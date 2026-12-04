@@ -10,12 +10,24 @@ import ky from 'ky'
 import pgFormat from 'pg-format'
 import { Counter, Gauge, Summary } from 'prom-client'
 
+import type {
+	HistoryObjectReader,
+	HistoryPinConfig,
+	HistorySchedulePin,
+} from './history-pinned-schedules.js'
 import type { ScheduleFeedDatabase } from './types.js'
 import {
 	feedNameDimension,
 	publishCloudWatchMetrics,
 } from './cloudwatch-metrics.js'
 import { connectToPostgres, getPgOpts } from './db.js'
+import {
+	historyPinConfig,
+	readActiveHistoryPins,
+	readPinnedScheduleArchive,
+	s3HistoryObjectReader,
+	verifyHistoryImportDigest,
+} from './history-pinned-schedules.js'
 import { createLogger } from './logger.js'
 import { register as metricsRegister } from './metrics.js'
 import {
@@ -24,7 +36,9 @@ import {
 	getLatestScheduleFeedCheck,
 	getScheduleFeedValidators,
 	isScheduleFeedDigestRetained,
+	listScheduleFeedArchives,
 	markLatestScheduleFeedChecked,
+	storeRestoredScheduleFeedArchive,
 	storeScheduleFeedArchive,
 	withScheduleFeedDigestLock,
 } from './schedule-feed-store.js'
@@ -40,6 +54,10 @@ const PREVIOUS_STOPTIMEUPDATES_POSTPROCESSING_D_PATH =
 const POSTPROCESSING_D_PATH = dirname(
 	PREVIOUS_STOPTIMEUPDATES_POSTPROCESSING_D_PATH,
 )
+const historyConfig = historyPinConfig()
+const readHistoryObject = historyConfig
+	? s3HistoryObjectReader(historyConfig)
+	: null
 
 const IMPORTER_LOG_LEVEL = process.env.LOG_LEVEL_POSTGIS_GTFS_IMPORTER ?? 'warn'
 const SCHEDULE_DATA_LOG_LEVEL = process.env.LOG_LEVEL_SCHEDULE_DATA ?? 'info'
@@ -281,7 +299,116 @@ const importDownloadedScheduleFeed = async (cfg: {
 	return result
 }
 
-const pruneScheduleFeedVersions = async (scheduleFeedName: string) => {
+const restoreHistoryPins = async (
+	scheduleFeedName: string,
+	pins: HistorySchedulePin[],
+	access: {
+		config: HistoryPinConfig
+		read: HistoryObjectReader
+	} | null = historyConfig && readHistoryObject
+		? { config: historyConfig, read: readHistoryObject }
+		: null,
+) => {
+	if (!access || !pins.length) return
+	ok(pins.length <= 3, 'history_pin_capacity')
+	const { config, read } = access
+	const archives = await listScheduleFeedArchives()
+	const current = await queryImportedScheduleFeedVersions({ scheduleFeedName })
+	for (const pin of [
+		...new Map(pins.map((pin) => [pin.digest, pin])).values(),
+	]) {
+		const equivalent = pins.filter(
+			(candidate) => candidate.digest === pin.digest,
+		)
+		ok(
+			equivalent.every(
+				(candidate) => candidate.archiveSha256 === pin.archiveSha256,
+			),
+			'history_pin_archive_conflict',
+		)
+		if (
+			archives.some((archive) => archive.feedDigest === pin.digest) &&
+			current.some((database) => database.feedDigest === pin.digest)
+		)
+			continue
+		const db = await connectToPostgres()
+		try {
+			// Separate from the normal request lease lock: downloads and imports
+			// must not hold up GET /feeds requests while a digest is recovered.
+			await withScheduleFeedDigestLock(
+				db,
+				`history-recovery:${pin.digest}`,
+				async () => {
+					const available = await queryImportedScheduleFeedVersions({
+						scheduleFeedName,
+					})
+					const stored = await listScheduleFeedArchives()
+					if (
+						stored.some((archive) => archive.feedDigest === pin.digest) &&
+						available.some((database) => database.feedDigest === pin.digest)
+					)
+						return
+					let acknowledged: HistorySchedulePin | undefined
+					for (const candidate of equivalent) {
+						if (await read(candidate.key + '.archived', 2048)) {
+							acknowledged = candidate
+							break
+						}
+					}
+					ok(acknowledged, 'history_pin_archive_not_acknowledged')
+					const archive = await readPinnedScheduleArchive(
+						config,
+						acknowledged,
+						read,
+					)
+					await verifyHistoryImportDigest(archive, POSTPROCESSING_D_PATH)
+					const existing = available.find(
+						(database) => database.feedDigest === pin.digest,
+					)
+					const imported =
+						existing ??
+						(
+							await importDownloadedScheduleFeed({
+								feedName: scheduleFeedName,
+								feedZip: archive.feedZip,
+							})
+						).newImport
+					ok(imported, 'history_pin_import_missing')
+					const name = 'name' in imported ? imported.name : imported.dbName
+					ok(
+						imported.feedDigest === pin.digest,
+						'history_pin_import_digest_mismatch',
+					)
+					const latest = stored[0]
+					ok(latest, 'history_pin_latest_upstream_missing')
+					const importedAt = Math.min(
+						archive.observedAt,
+						Math.floor(Date.parse(latest.importedAt) / 1000) - 1,
+					)
+					await storeRestoredScheduleFeedArchive({
+						dbName: name,
+						feedDigest: pin.digest,
+						feedZip: archive.feedZip,
+						importedAt,
+						etag: null,
+						lastModified: null,
+					})
+					scheduleLogger.info(
+						{ feedDigest: pin.digest, serviceDate: pin.serviceDate },
+						'restored exact history-pinned schedule',
+					)
+				},
+			)
+		} finally {
+			await db.end()
+		}
+	}
+}
+
+const pruneScheduleFeedVersions = async (
+	scheduleFeedName: string,
+	protectedDigests: ReadonlySet<string> = new Set(),
+) => {
 	const current = await queryImportedScheduleFeedVersions({
 		scheduleFeedName,
 	})
@@ -294,6 +421,7 @@ const pruneScheduleFeedVersions = async (scheduleFeedName: string) => {
 	const db = await connectToPostgres()
 	try {
 		for (const { feedDigest, name } of obsolete) {
+			if (protectedDigests.has(feedDigest)) continue
 			await withScheduleFeedDigestLock(db, feedDigest, async (client) => {
 				if (
 					feedDigest !== latest.feedDigest &&
@@ -372,6 +500,29 @@ const startRefreshingScheduleFeed = (
 		while (keepRefreshing) {
 			const startedAt = performance.now()
 			try {
+				// If discovery fails, leave the imported versions untouched. In
+				// particular, never prune a pin merely because S3 is unavailable.
+				const pins =
+					historyConfig && readHistoryObject
+						? await readActiveHistoryPins(historyConfig, readHistoryObject)
+						: []
+				const protectedDigests = new Set(pins.map((pin) => pin.digest))
+				const reconcileVersions = async () => {
+					try {
+						await restoreHistoryPins(scheduleFeedName, pins)
+					} catch (error) {
+						// Discovery succeeded, so these pins are protected even when
+						// a ZIP cannot be recovered. Keep unrelated upstream serving
+						// current and apply its normal bounded lease policy.
+						const currentDatabases = await pruneScheduleFeedVersions(
+							scheduleFeedName,
+							protectedDigests,
+						)
+						await onImportDone({ currentDatabases })
+						throw error
+					}
+					return pruneScheduleFeedVersions(scheduleFeedName, protectedDigests)
+				}
 				const download = await downloadScheduleFeed({
 					feedName: scheduleFeedName,
 					gtfsDownloadUrl: scheduleFeedUrl,
@@ -402,7 +553,7 @@ const startRefreshingScheduleFeed = (
 						importedAt: imported.importedAt,
 						lastModified: download.lastModified,
 					})
-					currentDatabases = await pruneScheduleFeedVersions(scheduleFeedName)
+					currentDatabases = await reconcileVersions()
 					if (!result.importSkipped) {
 						scheduleFeedLastImportedTimestamp.set(
 							{ feed_name: scheduleFeedName },
@@ -411,7 +562,7 @@ const startRefreshingScheduleFeed = (
 					}
 				} else {
 					dataImported.set({ feed_name: scheduleFeedName }, 0)
-					currentDatabases = await pruneScheduleFeedVersions(scheduleFeedName)
+					currentDatabases = await reconcileVersions()
 					const checkedAt = await markLatestScheduleFeedChecked()
 					ok(
 						checkedAt,
@@ -508,7 +659,9 @@ const startRefreshingScheduleFeed = (
 }
 
 export {
+	importDownloadedScheduleFeed,
 	pruneScheduleFeedVersions,
 	queryImportedScheduleFeedVersions,
+	restoreHistoryPins,
 	startRefreshingScheduleFeed,
 }

@@ -18,6 +18,8 @@ env REALTIME_FEED_FETCH_INTERVAL='1' REALTIME_FEED_FETCH_MIN_INTERVAL='1' \
 node --test ../dist/test/05-aggregate-gtfs-rt.js
 node --test ../dist/test/06-serve-gtfs-rt.js
 node --test ../dist/test/07-match-trip-update.js
+node --test ../dist/test/08-history-pins.js
+node --test ../dist/test/09-history-pin-retention.js
 
 source 01-match-prepare.sh 'test_mta_2024_03_18'
 env PGDATABASE=test_mta_2024_03_18 \
@@ -32,3 +34,4 @@ psql -c 'DROP DATABASE "test_sample_gtfs_feed"'
 # todo: rename to `10-service-end-to-end`?
 source 02-service-prepare.sh
 node --test ../dist/test/02-service.js
+node --test ../dist/test/10-history-pin-restore.js
