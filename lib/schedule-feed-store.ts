@@ -117,17 +117,22 @@ const refreshArchiveMetrics = async (force = false) => {
 	lastMetricsRefreshAt = Date.now()
 }
 
-const storeScheduleFeedArchive = async (cfg: {
+interface StoreArchive {
 	dbName: string
 	etag: string | null
 	feedDigest: string
 	feedZip: Buffer
 	importedAt: number
 	lastModified: string | null
-}) => {
+}
+
+const storeScheduleFeedArchive = async (
+	cfg: StoreArchive,
+	client?: PoolClient,
+) => {
 	await ensureScheduleFeedStore()
 	const { dbName, etag, feedDigest, feedZip, importedAt, lastModified } = cfg
-	const db = await getStoreDb()
+	const db = client ?? (await getStoreDb())
 	await db.query(
 		`
 				INSERT INTO schedule_feed_archives (
@@ -150,6 +155,33 @@ const storeScheduleFeedArchive = async (cfg: {
 			`,
 		[feedDigest, dbName, importedAt, feedZip, etag, lastModified],
 	)
+	if (!client) await refreshArchiveMetrics(true)
+}
+
+/** A restored history digest must not become the latest upstream timetable. */
+const storeRestoredScheduleFeedArchive = async (cfg: StoreArchive) => {
+	await ensureScheduleFeedStore()
+	const db = await getStoreDb()
+	const client = await db.connect()
+	try {
+		await client.query('BEGIN')
+		const updated = await client.query(
+			'UPDATE latest_successful_imports SET imported_at=$1 WHERE db_name=$2 AND feed_digest=$3',
+			[cfg.importedAt, cfg.dbName, cfg.feedDigest],
+		)
+		ok(updated.rowCount === 1, 'history_pin_import_record_missing')
+		await storeScheduleFeedArchive(cfg, client)
+		await client.query(
+			'UPDATE schedule_feed_archives SET first_requested_at=coalesce(first_requested_at,now()),last_requested_at=now() WHERE feed_digest=$1',
+			[cfg.feedDigest],
+		)
+		await client.query('COMMIT')
+	} catch (error) {
+		await client.query('ROLLBACK')
+		throw error
+	} finally {
+		client.release()
+	}
 	await refreshArchiveMetrics(true)
 }
 
@@ -390,5 +422,6 @@ export {
 	markLatestScheduleFeedChecked,
 	markScheduleFeedRequested,
 	storeScheduleFeedArchive,
+	storeRestoredScheduleFeedArchive,
 	withScheduleFeedDigestLock,
 }

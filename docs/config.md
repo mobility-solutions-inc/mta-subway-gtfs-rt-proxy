@@ -63,3 +63,22 @@ readiness set.
 | ------------------------------------------- | ------------- | ---- | ----------- |
 | `$STOP_TIME_UPDATES_MAX_AGE_SECONDS`        | `3 * 60 * 60` | s    |             | How long to store previous `StopTimeUpdate`s in the database for. |
 | `$STOP_TIME_UPDATES_CLEAN_INTERVAL_SECONDS` | `60 * 60`     | s    |             | How often to purge old `StopTimeUpdate`s from the database.       |
+
+### History-pinned subway schedules
+
+Set both `GTFS_HISTORY_PIN_BUCKET` and `GTFS_HISTORY_PIN_SOURCE_ID` to enable
+recovery of the collector's immutable subway day pins. The proxy reads only the
+previous, current and next New York service dates. Missing proxy versions are
+restored from the acknowledged original archive after verifying the capture,
+original ZIP and importer digests. A newer timetable never replaces a day pin.
+
+The role needs S3 GetObject access to that source's pin records, capture manifests
+and bodies, plus ListBucket restricted to the pin directory. Discovery failures
+stop imports and pruning for that refresh. Archive recovery failures keep known
+pins protected while unrelated versions follow the normal HTTP lease policy.
+Restored versions retain their earlier observation order so recovery cannot
+promote an older schedule to the latest upstream head. Recovery creates no new
+history observations or S3 objects.
+
+Deploy the read policy and recovery-capable image before enabling these settings.
+GTFS history retention remains paused independently of this proxy cache policy.
