@@ -1,6 +1,7 @@
 .cache
 dist
 node_modules
+.github/actions/artifact-signing
 pnpm-lock.yaml
 
 google-transit

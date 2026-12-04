@@ -15,6 +15,7 @@ export default tseslint.config(
 			'**/.eslintrc.cjs',
 			'eslint.config.mjs',
 			'.cache',
+			'.github/actions/artifact-signing',
 			'dist',
 			'pnpm-lock.yaml',
 			'google-transit',

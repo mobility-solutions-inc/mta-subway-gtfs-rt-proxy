@@ -44,6 +44,18 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: cd postgis-gtfs-importer && pnpm install --prod --ignore-workspace --no-lockfile
 
+      - name: Verify the shared artifact signing snapshot
+        run: |
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict'
+          import {createHash} from 'node:crypto'
+          import {readFileSync} from 'node:fs'
+          const directory = '.github/actions/artifact-signing/'
+          const upstream = JSON.parse(readFileSync(directory + 'UPSTREAM.json'))
+          for (const [file, expected] of Object.entries(upstream.files)) {
+            assert.equal(createHash('sha256').update(readFileSync(directory + file)).digest('hex'), expected, file)
+          }
+          JS
       - run: pnpm run format
       - run: pnpm run lint
       - run: pnpm run typecheck
