@@ -1,0 +1,10 @@
+{
+  "repository": "mobility-solutions-inc/aws-infra",
+  "commit": "952ae9b7b390e1953387d09d2310d62735b9b48b",
+  "path": ".github/actions/artifact-signing",
+  "files": {
+    "action.yml": "e49b3ec794f445d9cbfd4ef0d74f95100fb17b4d05e2c5006a7f7ed9648bbd5f",
+    "artifact-signing.mjs": "fd799aee1e99781922d082385532e69f649496843f0b28f0006f0441cc1f33d7",
+    "trust-policy.json": "7bcc4d0e9e8bec4b1e75a7e47fbc72c4424995496efb4cb559a53fa96a4a4956"
+  }
+}

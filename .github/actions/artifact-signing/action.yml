@@ -1,0 +1,75 @@
+name: PQ artifact signature
+description: Sign or verify a scoped DSSE release using the shared ML-DSA policy
+inputs:
+  operation:
+    description: sign-image, sign-package, verify-image, verify-images or verify-package
+    required: true
+  name:
+    description: Exact registry/repository for an image
+    default: ""
+  digest:
+    description: Immutable OCI sha256 digest
+    default: ""
+  file:
+    description: Exact retained npm tarball or rendered image list JSON
+    default: ""
+  registry:
+    description: Exact npm registry URL including trailing slash
+    default: ""
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+      with:
+        node-version: 26.14.0
+        package-manager-cache: false
+    - name: Inspect the pinned trust policy
+      id: policy
+      shell: bash
+      env:
+        POLICY: ${{ github.action_path }}/trust-policy.json
+      run: |
+        node --input-type=module <<'JS'
+        import {readFileSync, appendFileSync} from 'node:fs';
+        const p = JSON.parse(readFileSync(process.env.POLICY));
+        appendFileSync(process.env.GITHUB_OUTPUT, `has-keys=${Object.values(p.producers).some(v => v.keys.length > 0)}\nmode=${p.mode}\n`);
+        JS
+    - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd
+      if: startsWith(inputs.operation, 'sign-') && steps.policy.outputs.has-keys == 'true'
+      id: signer
+      with:
+        aws-region: us-east-2
+        role-to-assume: arn:aws:iam::156551339589:role/github-artifact-signer-${{ github.event.repository.name }}
+        role-duration-seconds: 900
+        role-session-name: artifact-${{ github.run_id }}
+        output-env-credentials: false
+        output-credentials: true
+    - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd
+      if: startsWith(inputs.operation, 'verify-') && steps.policy.outputs.has-keys == 'true'
+      id: verifier
+      with:
+        aws-region: us-east-2
+        role-to-assume: arn:aws:iam::156551339589:role/github-artifact-verifier
+        role-duration-seconds: 900
+        role-session-name: verify-${{ github.run_id }}
+        output-env-credentials: false
+        output-credentials: true
+    - name: Process the exact artifact
+      shell: bash
+      env:
+        TOOL: ${{ github.action_path }}/artifact-signing.mjs
+        POLICY: ${{ github.action_path }}/trust-policy.json
+        OPERATION: ${{ inputs.operation }}
+        ARTIFACT_NAME: ${{ inputs.name }}
+        ARTIFACT_DIGEST: ${{ inputs.digest }}
+        ARTIFACT_FILE: ${{ inputs.file }}
+        ARTIFACT_REGISTRY: ${{ inputs.registry }}
+        AWS_ACCESS_KEY_ID: ${{ steps.signer.outputs.aws-access-key-id || steps.verifier.outputs.aws-access-key-id }}
+        AWS_SECRET_ACCESS_KEY: ${{ steps.signer.outputs.aws-secret-access-key || steps.verifier.outputs.aws-secret-access-key }}
+        AWS_SESSION_TOKEN: ${{ steps.signer.outputs.aws-session-token || steps.verifier.outputs.aws-session-token }}
+        AWS_REGION: us-east-2
+        AWS_DEFAULT_REGION: us-east-2
+        AWS_EC2_METADATA_DISABLED: "true"
+      run: |
+        set -euo pipefail
+        node "$TOOL" "$OPERATION" --policy "$POLICY" --name "$ARTIFACT_NAME" --digest "$ARTIFACT_DIGEST" --file "$ARTIFACT_FILE" --registry "$ARTIFACT_REGISTRY"

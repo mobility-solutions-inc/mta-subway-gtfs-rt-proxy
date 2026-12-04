@@ -32,6 +32,7 @@ jobs:
         id: login-ecr
         uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2
       - name: Build and push
+        id: image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
@@ -41,3 +42,17 @@ jobs:
           tags: |
             ${{ steps.login-ecr.outputs.registry }}/ontra-ecr-mta-subway-gtfs-rt-proxy:latest
             ${{ steps.login-ecr.outputs.registry }}/ontra-ecr-mta-subway-gtfs-rt-proxy:${{ github.sha }}
+      - name: Sign the qualified image with ML-DSA
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && vars.PQ_ARTIFACT_SIGNING == 'true'
+        uses: ./.github/actions/artifact-signing
+        with:
+          operation: sign-image
+          name: 156551339589.dkr.ecr.us-east-2.amazonaws.com/ontra-ecr-mta-subway-gtfs-rt-proxy
+          digest: ${{ steps.image.outputs.digest }}
+      - name: Verify the exact image release
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        uses: ./.github/actions/artifact-signing
+        with:
+          operation: verify-image
+          name: 156551339589.dkr.ecr.us-east-2.amazonaws.com/ontra-ecr-mta-subway-gtfs-rt-proxy
+          digest: ${{ steps.image.outputs.digest }}

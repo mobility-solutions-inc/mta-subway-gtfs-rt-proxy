@@ -1,0 +1,54 @@
+{
+  "schemaVersion": 1,
+  "mode": "observe",
+  "region": "us-east-2",
+  "bucket": "ontra-artifact-signatures-156551339589",
+  "externalImages": [],
+  "producers": {
+    "mobility-solutions-inc/qm": {
+      "images": [
+        "156551339589.dkr.ecr.us-east-2.amazonaws.com/am-core",
+        "156551339589.dkr.ecr.us-east-2.amazonaws.com/am-web-ui",
+        "156551339589.dkr.ecr.us-east-2.amazonaws.com/am-portal",
+        "156551339589.dkr.ecr.us-east-2.amazonaws.com/am-agent",
+        "156551339589.dkr.ecr.us-east-2.amazonaws.com/am-substrate-worker"
+      ],
+      "packages": [
+        "https://registry.npmjs.org/@agentqueue/worker",
+        "https://ontra-156551339589.d.codeartifact.us-east-2.amazonaws.com/npm/am/@agentqueue/planning-contracts"
+      ],
+      "keys": []
+    },
+    "mobility-solutions-inc/ontra-repo": {
+      "images": [
+        "156551339589.dkr.ecr.us-east-2.amazonaws.com/ontra-ecr-typescript",
+        "156551339589.dkr.ecr.us-east-2.amazonaws.com/ontra-ecr-python",
+        "156551339589.dkr.ecr.us-east-2.amazonaws.com/ontra-ecr-dispatcher",
+        "156551339589.dkr.ecr.us-east-2.amazonaws.com/ontra-ecr-gtfs-history",
+        "156551339589.dkr.ecr.us-east-2.amazonaws.com/ontra-ecr-gtfs-history-batch",
+        "156551339589.dkr.ecr.us-east-2.amazonaws.com/ontra-ecr-network-access-batch",
+        "156551339589.dkr.ecr.us-east-2.amazonaws.com/ontra-ecr-network-comparison-batch"
+      ],
+      "packages": [],
+      "keys": []
+    },
+    "mobility-solutions-inc/ontra": {
+      "images": [
+        "156551339589.dkr.ecr.us-east-2.amazonaws.com/ontra-ecr-otp",
+        "156551339589.dkr.ecr.us-east-2.amazonaws.com/ontra-ecr-graphhopper"
+      ],
+      "packages": [],
+      "keys": []
+    },
+    "mobility-solutions-inc/y-sweet": {
+      "images": ["ghcr.io/mobility-solutions-inc/y-sweet"],
+      "packages": [],
+      "keys": []
+    },
+    "mobility-solutions-inc/mta-subway-gtfs-rt-proxy": {
+      "images": ["156551339589.dkr.ecr.us-east-2.amazonaws.com/ontra-ecr-mta-subway-gtfs-rt-proxy"],
+      "packages": [],
+      "keys": []
+    }
+  }
+}
