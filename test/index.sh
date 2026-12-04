@@ -19,7 +19,10 @@ node --test ../dist/test/05-aggregate-gtfs-rt.js
 node --test ../dist/test/06-serve-gtfs-rt.js
 node --test ../dist/test/07-match-trip-update.js
 node --test ../dist/test/08-history-pins.js
-node --test ../dist/test/09-history-pin-retention.js
+env GTFS_HISTORY_PIN_BUCKET=history-fixture \
+	GTFS_HISTORY_PIN_SOURCE_ID=9105cb1e-2b54-4c9a-96b0-5c557d0101a1 \
+	AWS_EC2_METADATA_DISABLED=true \
+	node --test ../dist/test/09-history-pin-retention.js
 
 source 01-match-prepare.sh 'test_mta_2024_03_18'
 env PGDATABASE=test_mta_2024_03_18 \

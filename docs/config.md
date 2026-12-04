@@ -80,5 +80,9 @@ Restored versions retain their earlier observation order so recovery cannot
 promote an older schedule to the latest upstream head. Recovery creates no new
 history observations or S3 objects.
 
+With recovery enabled, startup loads warm schedule databases without pruning.
+Pruning waits for a successful pin discovery in the refresh loop, so a restart
+cannot delete pinned versions or force needless reimports during an S3 outage.
+
 Deploy the read policy and recovery-capable image before enabling these settings.
 GTFS history retention remains paused independently of this proxy cache policy.
