@@ -3,7 +3,9 @@ import { randomBytes } from 'node:crypto'
 import { test } from 'node:test'
 
 import { connectToPostgres } from '../lib/db.js'
+import { historyPinConfig } from '../lib/history-pinned-schedules.js'
 import {
+	loadInitialScheduleFeedVersions,
 	pruneScheduleFeedVersions,
 	queryImportedScheduleFeedVersions,
 } from '../lib/refresh-schedule-feeds.js'
@@ -14,7 +16,8 @@ import {
 	storeScheduleFeedArchive,
 } from '../lib/schedule-feed-store.js'
 
-test('restored history versions preserve the upstream head and only active pins survive pruning', async () => {
+test('restored history versions survive startup and only active pins survive refresh pruning', async () => {
+	assert(historyPinConfig(), 'This test requires history pin recovery enabled')
 	assert(
 		['localhost', '127.0.0.1'].includes(process.env.PGHOST ?? ''),
 		'This test requires disposable loopback PostgreSQL',
@@ -88,6 +91,14 @@ test('restored history versions preserve the upstream head and only active pins 
 		await db.query(
 			'UPDATE schedule_feed_archives SET last_requested_at=NULL WHERE feed_digest=$1',
 			[recovery.feedDigest],
+		)
+		// Before the first successful S3 discovery, startup cannot know which
+		// expired HTTP leases still belong to the collector's active day pins.
+		// Keep these warm databases usable instead of dropping/reimporting them.
+		const initial = await loadInitialScheduleFeedVersions(feed)
+		assert.deepEqual(
+			initial.map((version) => version.name).sort(),
+			[...names].sort(),
 		)
 		const retained = await pruneScheduleFeedVersions(
 			feed,

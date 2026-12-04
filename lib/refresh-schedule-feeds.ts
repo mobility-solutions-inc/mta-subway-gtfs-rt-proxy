@@ -458,6 +458,13 @@ const pruneScheduleFeedVersions = async (
 	return await queryImportedScheduleFeedVersions({ scheduleFeedName })
 }
 
+const loadInitialScheduleFeedVersions = (scheduleFeedName: string) =>
+	// Pin discovery belongs to refresh. Keep warm databases available during
+	// startup, including an S3 outage, until that refresh can safely prune.
+	historyConfig
+		? queryImportedScheduleFeedVersions({ scheduleFeedName })
+		: pruneScheduleFeedVersions(scheduleFeedName)
+
 interface StartRefreshingScheduleFeedConfig {
 	onImportDone: (payload: {
 		currentDatabases: ScheduleFeedDatabase[]
@@ -660,6 +667,7 @@ const startRefreshingScheduleFeed = (
 
 export {
 	importDownloadedScheduleFeed,
+	loadInitialScheduleFeedVersions,
 	pruneScheduleFeedVersions,
 	queryImportedScheduleFeedVersions,
 	restoreHistoryPins,

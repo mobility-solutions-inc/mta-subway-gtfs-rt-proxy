@@ -24,7 +24,7 @@ import {
 } from './lib/metrics.js'
 import { protobufLongToNumber } from './lib/protobuf.js'
 import {
-	pruneScheduleFeedVersions,
+	loadInitialScheduleFeedVersions,
 	startRefreshingScheduleFeed,
 } from './lib/refresh-schedule-feeds.js'
 import {
@@ -377,7 +377,7 @@ const createService = async (opt: CreateServiceOptions = {}) => {
 
 	let currentDatabases: ScheduleFeedDatabase[] = []
 	{
-		currentDatabases = await pruneScheduleFeedVersions(scheduleFeedName)
+		currentDatabases = await loadInitialScheduleFeedVersions(scheduleFeedName)
 		// todo: do this in parallel?
 		for (const { name, feedDigest } of currentDatabases) {
 			logger.trace(
