@@ -48,9 +48,9 @@ test('coalesces concurrent queries including empty misses; retries failures', as
 	)
 	strictEqual(calls, 1)
 	await rejects(
-		cache.load(owner, 'digest', 'error', async () => {
-			throw new Error('query failed')
-		}),
+		cache.load(owner, 'digest', 'error', () =>
+			Promise.reject(new Error('query failed')),
+		),
 	)
 	deepStrictEqual(
 		await cache.load(owner, 'digest', 'error', () =>
