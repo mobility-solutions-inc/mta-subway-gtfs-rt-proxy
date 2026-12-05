@@ -44,7 +44,9 @@ Schedule lookups first select candidate trip IDs from `trips` before expanding
 `arrivals_departures`. Immutable lookup results (including misses) use a global
 LRU cache, keyed by the full schedule digest, database pool, query and parameters.
 The cache never stores realtime predictions or matching decisions; closing a
-matcher invalidates its entries. Schedule databases must remain immutable after
+matcher invalidates its entries. Matching cache-hit bursts and feed encoding yield
+to HTTP I/O; fully encoded aggregate variants publish atomically, and an older
+concurrent encode cannot replace a newer snapshot. Schedule databases must remain immutable after
 import, as they are in the normal versioned importer workflow.
 
 - `SCHEDULE_LOOKUP_CACHE_ENTRIES` (default `10000`) caps entries across all versions.

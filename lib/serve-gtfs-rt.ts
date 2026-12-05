@@ -1,3 +1,4 @@
+import { setImmediate as yieldToIo } from 'node:timers/promises'
 import { etag as computeEtag } from 'etag'
 import { Gauge } from 'prom-client'
 import serveBuffer from 'serve-buffer'
@@ -6,7 +7,7 @@ import type { FeedMessage, HttpRequest, HttpResponse } from './types.js'
 import { register as metricsRegister } from './metrics.js'
 import gtfsRtBindings from './mta-gtfs-realtime.pb.js'
 
-const { FeedMessage } = gtfsRtBindings.transit_realtime
+const { FeedMessage, FeedEntity } = gtfsRtBindings.transit_realtime
 
 class FeedMessageVerificationError extends Error {
 	feedMessage: FeedMessage
@@ -29,6 +30,32 @@ const encodeFeedMessage = (feedMessage: FeedMessage): Buffer => {
 	}
 	const feedEncoded = Buffer.from(FeedMessage.encode(message).finish())
 	return feedEncoded
+}
+
+// Preserve the normal protobuf wire format while bounding synchronous work.
+// Large aggregate feeds must not monopolize the rider-serving event loop.
+const encodeFeedMessageCooperatively = async (
+	feedMessage: FeedMessage,
+): Promise<Buffer> => {
+	await yieldToIo()
+	const headerOnly = { ...feedMessage, entity: [] } as Parameters<
+		typeof FeedMessage.encode
+	>[0]
+	const headerError = FeedMessage.verify(headerOnly)
+	if (headerError)
+		throw new FeedMessageVerificationError(headerError, feedMessage)
+	const writer = FeedMessage.encode(headerOnly)
+	for (let i = 0; i < feedMessage.entity.length; i++) {
+		const entity = feedMessage.entity[i] as Parameters<
+			typeof FeedEntity.encode
+		>[0]
+		const error = FeedEntity.verify(entity)
+		if (error) throw new FeedMessageVerificationError(error, feedMessage)
+		// FeedMessage.entity is repeated length-delimited field 2.
+		FeedEntity.encode(entity, writer.uint32(18).fork()).ldelim()
+		if (i % 8 === 7) await yieldToIo()
+	}
+	return Buffer.from(writer.finish())
 }
 
 const encodedFeedSizeBytes = new Gauge({
@@ -54,25 +81,50 @@ const serveFeed = (cfg: ServeFeedConfig) => {
 	let vehiclePositionsFeed: Buffer | null = null
 	let timeModified = new Date(0)
 	let etag: string | null = null
-	const setFeed = (feedMessage: FeedMessage) => {
-		// todo: debug-log
-		feed = encodeFeedMessage(feedMessage)
-		tripUpdatesFeed = encodeFeedMessage({
-			...feedMessage,
-			entity: feedMessage.entity.filter((entity) => entity.trip_update != null),
-		})
-		vehiclePositionsFeed = encodeFeedMessage({
-			...feedMessage,
-			entity: feedMessage.entity.filter((entity) => entity.vehicle != null),
-		})
+
+	let publication = 0
+	const publish = (buffers: [Buffer, Buffer, Buffer]) => {
+		;[feed, tripUpdatesFeed, vehiclePositionsFeed] = buffers
 		timeModified = new Date()
 		encodedFeedSizeBytes.set(
-			{
-				schedule_feed_digest: scheduleFeedDigestSlice,
-			},
+			{ schedule_feed_digest: scheduleFeedDigestSlice },
 			feed.length,
 		)
 		etag = computeEtag(feed)
+	}
+	const variants = (
+		message: FeedMessage,
+	): [FeedMessage, FeedMessage, FeedMessage] => [
+		message,
+		{
+			...message,
+			entity: message.entity.filter((entity) => entity.trip_update != null),
+		},
+		{
+			...message,
+			entity: message.entity.filter((entity) => entity.vehicle != null),
+		},
+	]
+	const setFeed = (message: FeedMessage) => {
+		publication++
+		const [all, updates, positions] = variants(message)
+		publish([
+			encodeFeedMessage(all),
+			encodeFeedMessage(updates),
+			encodeFeedMessage(positions),
+		])
+	}
+	const setFeedCooperatively = async (message: FeedMessage) => {
+		const version = ++publication
+		const [all, updates, positions] = variants(message)
+		const buffers: [Buffer, Buffer, Buffer] = [
+			await encodeFeedMessageCooperatively(all),
+			await encodeFeedMessageCooperatively(updates),
+			await encodeFeedMessageCooperatively(positions),
+		]
+		// Concurrent source updates can finish encoding out of order. Publish
+		// all three variants together, only if this is still the newest request.
+		if (version === publication) publish(buffers)
 	}
 
 	// modeled after https://github.com/derhuerst/hafas-gtfs-rt-feed/blob/8.2.3/lib/serve.js#L172-L177
@@ -106,9 +158,10 @@ const serveFeed = (cfg: ServeFeedConfig) => {
 
 	return {
 		setFeed,
+		setFeedCooperatively,
 		onRequest,
 	}
 }
 
 export type { FeedEntityType }
-export { encodeFeedMessage, serveFeed }
+export { encodeFeedMessage, encodeFeedMessageCooperatively, serveFeed }

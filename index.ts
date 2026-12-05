@@ -183,7 +183,7 @@ const createService = async (opt: CreateServiceOptions = {}) => {
 			scheduleFeedDigestSlice,
 		})
 		const {
-			setFeed: setAggregateFeedMessage,
+			setFeedCooperatively: setAggregateFeedMessage,
 			onRequest: serveAggregateFeedOnRequest,
 		} = serveFeed({
 			scheduleFeedDigest,
@@ -197,11 +197,13 @@ const createService = async (opt: CreateServiceOptions = {}) => {
 			}
 			logger.debug(__logCtx, 'setting up feed handler')
 
-			const { setFeed: setFeedMessage, onRequest: serveFeedOnRequest } =
-				serveFeed({
-					scheduleFeedDigest,
-					scheduleFeedDigestSlice,
-				})
+			const {
+				setFeedCooperatively: setFeedMessage,
+				onRequest: serveFeedOnRequest,
+			} = serveFeed({
+				scheduleFeedDigest,
+				scheduleFeedDigestSlice,
+			})
 
 			const startedProcessingAt = Date.now()
 			let lastSuccessfulProcessingAt = 0
@@ -231,7 +233,7 @@ const createService = async (opt: CreateServiceOptions = {}) => {
 								feedEncoded,
 								realtimeFeedName,
 							)
-							setFeedMessage(feedMessage)
+							await setFeedMessage(feedMessage)
 							const aggregateFeedMessage = aggregateFeed.setSourceFeed(
 								realtimeFeedName,
 								feedMessage,
@@ -246,7 +248,7 @@ const createService = async (opt: CreateServiceOptions = {}) => {
 									'aggregate realtime feed is waiting for sources',
 								)
 							} else {
-								setAggregateFeedMessage(aggregateFeedMessage)
+								await setAggregateFeedMessage(aggregateFeedMessage)
 							}
 							lastSuccessfulProcessingAt = Date.now()
 							const sourceTimestamp = feedMessage.header.timestamp
