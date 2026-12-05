@@ -28,17 +28,36 @@ In addition, the `$PG_POOL_SIZE` environment variable determines how many simult
 
 ## Realtime feed processing
 
-| environment variable                | default                                | unit | description                                                                                                                                                                                                                               |
-| ----------------------------------- | -------------------------------------- | ---- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `$LOG_LEVEL_REALTIME_FETCHING`      | `info`                                 |      | How many logs to print regarding Realtime data fetching.                                                                                                                                                                                  |
-| `$REALTIME_FEED_FETCH_INTERVAL`     | `30`                                   | s    | How often to fetch MTA's Realtime feeds, minus the duration it took last time.                                                                                                                                                            |
-| `$REALTIME_FEED_FETCH_MIN_INTERVAL` | `30`                                   | s    | Minimum time to wait between fetches of each MTA Realtime feed. Effectively a lower bound for `$REALTIME_FEED_FETCH_INTERVAL`.                                                                                                            |
-| `$REALTIME_FETCHING_USER_AGENT`     | `mta-subway-gtfs-rt-proxy v${version}` |      | [HTTP `User-Agent`](https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/User-Agent#specifications) to use while fetching the Realtime feeds from MTA.                                                                               |
-| `$MTA_API_ACCESS_KEY`               | _none_                                 |      | API key to use when fetching the Realtime feeds from MTA's API.                                                                                                                                                                           |
-| `$LOG_LEVEL_MATCHING`               | `warn`                                 |      | How many logs to print regarding the matching of Realtime data against Schedule data.                                                                                                                                                     |
-| `$MATCH_CONCURRENCY`                | `os.cpus().length * 2`                 |      | The number of `FeedEntity`s to match concurrently. Note that this limit is applied _per Realtime feed_. Also note that the matching throughput is also limited by `$PG_POOL_SIZE` as well as the PostgreSQL server's number of CPU cores. |
-| `$MATCH_DB_TIMEOUT`                 | `5 * 60`                               | s    | Maximum time to wait for a database connection, and for each database query, while matching. Keeps a connection that died mid-query from blocking a Realtime feed's processing forever.                                                   |
-| `$REALTIME_PROCESSING_STALL_AFTER`  | `15 * 60`                              | s    | If processing a single Realtime feed update takes longer than this, `/live` and `/health` report failure so that the process gets restarted.                                                                                              |
+| environment variable                | default                                | unit | description                                                                                                                                                                                                   |
+| ----------------------------------- | -------------------------------------- | ---- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `$LOG_LEVEL_REALTIME_FETCHING`      | `info`                                 |      | How many logs to print regarding Realtime data fetching.                                                                                                                                                      |
+| `$REALTIME_FEED_FETCH_INTERVAL`     | `30`                                   | s    | How often to fetch MTA's Realtime feeds, minus the duration it took last time.                                                                                                                                |
+| `$REALTIME_FEED_FETCH_MIN_INTERVAL` | `30`                                   | s    | Minimum time to wait between fetches of each MTA Realtime feed. Effectively a lower bound for `$REALTIME_FEED_FETCH_INTERVAL`.                                                                                |
+| `$REALTIME_FETCHING_USER_AGENT`     | `mta-subway-gtfs-rt-proxy v${version}` |      | [HTTP `User-Agent`](https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/User-Agent#specifications) to use while fetching the Realtime feeds from MTA.                                                   |
+| `$MTA_API_ACCESS_KEY`               | _none_                                 |      | API key to use when fetching the Realtime feeds from MTA's API.                                                                                                                                               |
+| `$LOG_LEVEL_MATCHING`               | `warn`                                 |      | How many logs to print regarding the matching of Realtime data against Schedule data.                                                                                                                         |
+| `$MATCH_CONCURRENCY`                | `os.availableParallelism()`            |      | The process-wide number of `FeedEntity`s to match concurrently across all Realtime feeds and retained Schedule versions. Must be a positive integer. Database pool size and server CPU also limit throughput. |
+| `$MATCH_DB_TIMEOUT`                 | `5 * 60`                               | s    | Maximum time to wait for a database connection, and for each database query, while matching. Keeps a connection that died mid-query from blocking a Realtime feed's processing forever.                       |
+| `$REALTIME_PROCESSING_STALL_AFTER`  | `15 * 60`                              | s    | If processing a single Realtime feed update takes longer than this, `/live` and `/health` report failure so that the process gets restarted.                                                                  |
+
+Schedule lookups first select candidate trip IDs from `trips` before expanding
+`arrivals_departures`. Immutable lookup results (including misses) use a global
+LRU cache, keyed by the full schedule digest, database pool, query and parameters.
+The cache never stores realtime predictions or matching decisions; closing a
+matcher invalidates its entries. Matching cache-hit bursts and feed encoding yield
+to HTTP I/O; fully encoded aggregate variants publish atomically, and an older
+concurrent encode cannot replace a newer snapshot. Schedule databases must remain immutable after
+import, as they are in the normal versioned importer workflow.
+
+- `SCHEDULE_LOOKUP_CACHE_ENTRIES` (default `10000`) caps entries across all versions.
+- `SCHEDULE_LOOKUP_CACHE_ROWS` (default `200000`) also caps the total cached rows.
+
+Both limits must be nonnegative integers. Set either to `0` to disable caching.
+Oversized results are returned normally without caching. The
+`schedule_lookup_cache_requests_total{result="hit|miss|coalesced"}` counter and
+`schedule_lookup_cache_entries` / `schedule_lookup_cache_rows` gauges expose use
+without trip or query labels. This does not change schedule retention or enable
+history recovery.
 
 By default, each MTA Subway Realtime feed group is fetched from MTA's v2 feeds,
 e.g. `https://api-endpoint.mta.info/Dataservice/mtagtfsfeeds/nyct-v2%2Fgtfs-ace`.

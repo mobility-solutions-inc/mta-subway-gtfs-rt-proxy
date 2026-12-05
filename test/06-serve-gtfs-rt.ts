@@ -60,11 +60,11 @@ test('serving a feed to a client that has gone away does not crash', async () =>
 })
 
 test('serving feeds preserves compression and conditional requests', async (t) => {
-	const { setFeed, onRequest } = serveFeed({
+	const { setFeedCooperatively: setFeed, onRequest } = serveFeed({
 		scheduleFeedDigest: '01234567',
 		scheduleFeedDigestSlice: '0',
 	})
-	setFeed(feedMessage)
+	await setFeed(feedMessage)
 
 	const server = createServer((req, res) => {
 		onRequest(req, res, 'trip-updates')
@@ -134,7 +134,7 @@ test('serving feeds preserves compression and conditional requests', async (t) =
 		strictEqual(partial.statusCode, 206)
 		deepStrictEqual(partial.body, plain.body.subarray(0, 4))
 
-		setFeed({
+		await setFeed({
 			...feedMessage,
 			header: { ...feedMessage.header, timestamp: 1790800001 },
 		})
@@ -152,5 +152,69 @@ test('serving feeds preserves compression and conditional requests', async (t) =
 				else resolve()
 			})
 		})
+	}
+})
+
+test('cooperative encoding preserves protobuf bytes and yields to I/O', async () => {
+	const { encodeFeedMessage, encodeFeedMessageCooperatively } =
+		await import('../lib/serve-gtfs-rt.js')
+	const message: FeedMessage = {
+		header: feedMessage.header,
+		entity: Array.from({ length: 500 }, (_, i) => ({
+			id: String(i),
+			trip_update: {
+				trip: { trip_id: `trip-${i}`, route_id: '1', start_date: '20261205' },
+				stop_time_update: [
+					{
+						stop_id: '127N',
+						stop_sequence: 0,
+						arrival: { time: 1790801000, delay: 5 },
+					},
+				],
+			},
+		})),
+	}
+	let complete = false
+	const encoding = encodeFeedMessageCooperatively(message).then((buffer) => {
+		complete = true
+		return buffer
+	})
+	await new Promise<void>((resolve) => setImmediate(resolve))
+	strictEqual(complete, false)
+	deepStrictEqual(await encoding, encodeFeedMessage(message))
+})
+
+test('cooperative publications are atomic and an older encode cannot replace a newer feed', async () => {
+	const { encodeFeedMessage } = await import('../lib/serve-gtfs-rt.js')
+	const service = serveFeed({
+		scheduleFeedDigest: '01234567',
+		scheduleFeedDigestSlice: '0',
+	})
+	service.setFeed(feedMessage)
+	const server = createServer((req, res) => service.onRequest(req, res))
+	await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+	const { port } = server.address() as AddressInfo
+	try {
+		const old: FeedMessage = {
+			...feedMessage,
+			entity: Array.from({ length: 500 }, (_, i) => ({ id: String(i) })),
+		}
+		const latest: FeedMessage = {
+			...feedMessage,
+			header: { ...feedMessage.header, timestamp: 1790800002 },
+			entity: [{ id: 'latest' }],
+		}
+		const pending = service.setFeedCooperatively(old)
+		await service.setFeedCooperatively(latest)
+		await pending
+		const response = await fetch(`http://127.0.0.1:${port}/`)
+		deepStrictEqual(
+			Buffer.from(await response.arrayBuffer()),
+			encodeFeedMessage(latest),
+		)
+	} finally {
+		await new Promise<void>((resolve, reject) =>
+			server.close((error) => (error ? reject(error) : resolve())),
+		)
 	}
 })

@@ -53,6 +53,12 @@ const assertQueriesWithThenWithoutSequence = (
 	stopSequence: number,
 ) => {
 	strictEqual(queries.length, 6)
+	for (const query of queries) {
+		ok(
+			Buffer.byteLength(query.name ?? '') <= 63,
+			'prepared statement name must not be truncated',
+		)
+	}
 	for (const query of queries.slice(0, 3)) {
 		strictEqual(query.values?.[1], stopId)
 		strictEqual(query.values?.[5], stopSequence)

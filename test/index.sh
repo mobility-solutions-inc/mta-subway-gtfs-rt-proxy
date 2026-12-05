@@ -20,6 +20,8 @@ node --test ../dist/test/06-serve-gtfs-rt.js
 node --test ../dist/test/07-match-trip-update.js
 node --test ../dist/test/08-history-pins.js
 node --test ../dist/test/09-history-pin-retention.js
+node --test ../dist/test/11-schedule-lookup-cache.js
+node --test ../dist/test/12-matching-budget.js
 
 source 01-match-prepare.sh 'test_mta_2024_03_18'
 env PGDATABASE=test_mta_2024_03_18 \

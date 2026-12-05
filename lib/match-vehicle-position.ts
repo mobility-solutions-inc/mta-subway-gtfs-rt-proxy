@@ -94,6 +94,7 @@ const createMatchVehiclePosition = (cfg: MatchConfig) => {
 			// todo: propose a spec change
 			stop_id,
 			stop_sequence: current_stop_sequence,
+			scheduleFeedDigest,
 			scheduleFeedDigestSlice,
 			db,
 			isMatch,
