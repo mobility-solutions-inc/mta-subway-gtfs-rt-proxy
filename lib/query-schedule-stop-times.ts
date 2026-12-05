@@ -2,6 +2,7 @@ import { ok, strictEqual } from 'node:assert'
 import type { Counter, Summary } from 'prom-client'
 
 import type { Db, Logger, ScheduleStopTime } from './types.js'
+import { scheduleLookupCache } from './schedule-lookup-cache.js'
 
 // Make customizable to allow testing with other GTFS Schedule feeds.
 const TRIP_ID_SUFFIX_SEPARATOR = process.env.TRIP_ID_SUFFIX_SEPARATOR ?? '_'
@@ -59,20 +60,29 @@ const _buildScheduleStopTimesQuery = (
 	ok(!(distinctTrips && queryTripStopTimes))
 
 	let text = `\
+WITH candidate_trips AS MATERIALIZED (
+	SELECT trip_id FROM trips
+	WHERE route_id = $1 AND ${tripIdFilterClause}
+)
 	SELECT${distinctTrips ? ' DISTINCT' : ''}
 		"date",
-		trip_id
-	FROM arrivals_departures
-	WHERE route_id = $1
+		ad.trip_id
+	FROM candidate_trips c
+	CROSS JOIN LATERAL (
+		SELECT "date", trip_id, stop_sequence_consec
+		FROM arrivals_departures
+		WHERE trip_id = c.trip_id AND route_id = $1
 	-- Because we identify our parameters using their index in the "values" array below, dynamically inserting the entire "stop_id" condition would mean that all subsequent parameters' indices change, making the code much more complex.
 	-- Instead, if "stop_id" is "null", we make this condition *always* true by comparing "$2" to itself. Because in SQL "NULL" is compared using the "is" operator, we use "1", yielding "AND 1 = 1".
 	AND ${stop_id === null ? '$2' : 'stop_id'} = $2
 	-- Same approach as with stop_id above.
 	AND ${stop_sequence === null ? '$6' : 'stop_sequence'} = $6
 	AND "date" = $3
-	AND ${tripIdFilterClause}
 	-- todo: for now, we don't support frequencies.txt-based trips yet
 	AND frequencies_it = -1
+	-- Keep the small trip candidate set outside the expanded stop-times view.
+	OFFSET 0
+	) ad
 	${distinctTrips ? '' : 'ORDER BY stop_sequence_consec ASC'}
 	LIMIT $5
 `
@@ -106,7 +116,7 @@ LIMIT $7
 	return {
 		// allow `pg` to create a prepared statement
 		name: [
-			queryTripStopTimes ? 'trip_' : 'stop_times_',
+			queryTripStopTimes ? 'candidate_trip_' : 'candidate_stop_times_',
 			matchLimit,
 			'_',
 			tripStopTimesLimit,
@@ -147,6 +157,7 @@ interface QueryScheduleStopTimesConfig {
 	queryTripStopTimes: boolean
 	realtimeFeedName?: string | null
 	route_id: string
+	scheduleFeedDigest: string
 	scheduleFeedDigestSlice: string
 	start_date: string
 	stop_id?: string | null
@@ -165,6 +176,7 @@ const queryScheduleStopTimes = async (
 		trip_id,
 		stop_id = null,
 		stop_sequence = null,
+		scheduleFeedDigest,
 		scheduleFeedDigestSlice,
 		realtimeFeedName,
 		db,
@@ -180,6 +192,14 @@ const queryScheduleStopTimes = async (
 	ok(start_date, 'missing/empty start_date')
 	ok(trip_id, 'missing/empty trip_id')
 	strictEqual(typeof isMatch, 'function', 'isMatch must be a function')
+
+	const queryRows = (query: ScheduleStopTimesQuery) =>
+		scheduleLookupCache.load(
+			db,
+			scheduleFeedDigest,
+			JSON.stringify([query.name, query.values]),
+			async () => (await db.query<ScheduleStopTime>(query)).rows,
+		)
 
 	const logCtx = {
 		scheduleFeedDigestSlice,
@@ -243,7 +263,7 @@ const queryScheduleStopTimes = async (
 		})
 
 		const t0 = performance.now()
-		const { rows: scheduleStopTimes } = await db.query<ScheduleStopTime>(query)
+		const scheduleStopTimes = await queryRows(query)
 		const matching = isMatch(scheduleStopTimes)
 
 		dbQueryTimeSeconds.observe(
@@ -367,7 +387,7 @@ const queryScheduleStopTimes = async (
 		)
 
 		const t0 = performance.now()
-		const { rows: scheduleStopTimes } = await db.query<ScheduleStopTime>(query)
+		const scheduleStopTimes = await queryRows(query)
 		const matching = isMatch(scheduleStopTimes)
 
 		dbQueryTimeSeconds.observe(
@@ -421,8 +441,7 @@ const queryScheduleStopTimes = async (
 		)
 
 		const t0 = performance.now()
-		const { rows: candidates } =
-			await db.query<ScheduleStopTime>(candidatesQuery)
+		const candidates = await queryRows(candidatesQuery)
 		let scheduleStopTimes: ScheduleStopTime[] = []
 		if (candidates.length === 1) {
 			// Query the unique candidate exactly, as if the Realtime trip ID had matched it in the first place.
@@ -438,7 +457,7 @@ const queryScheduleStopTimes = async (
 				queryTripStopTimes,
 				tripStopTimesLimit,
 			})
-			;({ rows: scheduleStopTimes } = await db.query<ScheduleStopTime>(query))
+			scheduleStopTimes = await queryRows(query)
 		} else if (candidates.length > 1) {
 			logger.warn(
 				{

@@ -1,6 +1,4 @@
 import { ok, strictEqual } from 'node:assert'
-import { cpus as osCpus } from 'node:os'
-import pLimit from 'p-limit'
 import { Gauge } from 'prom-client'
 
 import type {
@@ -16,22 +14,13 @@ import { createLogger } from './logger.js'
 import { createMatchAlert } from './match-alert.js'
 import { createMatchTripUpdate } from './match-trip-update.js'
 import { createMatchVehiclePosition } from './match-vehicle-position.js'
+import { runMatching } from './matching-budget.js'
 import { register as metricsRegister } from './metrics.js'
 import gtfsRtBindings from './mta-gtfs-realtime.pb.js'
 import { createStoreAndRestoreStopTimeUpdatesFromDb } from './restore-stoptimeupdates.js'
+import { scheduleLookupCache } from './schedule-lookup-cache.js'
 
 const MATCHING_LOG_LEVEL = process.env.LOG_LEVEL_MATCHING ?? 'warn'
-
-const MATCH_CONCURRENCY = process.env.MATCH_CONCURRENCY
-	? parseInt(process.env.MATCH_CONCURRENCY)
-	: // todo: This makes assumptions about the PostgreSQL machine. Query the *PostgreSQL server's* no. of cores, instead of the machine that this code runs on.
-		// There seems to be no clean way – that is allowed with managed DBs, too – to determine this.
-		// For example, the following code isn't allowed to run on DigitalOceans managed DBs:
-		//     CREATE TEMPORARY TABLE cpu_cores (num_cores integer);
-		//     COPY cpu_cores (num_cores) FROM PROGRAM 'sysctl -n hw.ncpu';
-		//     SELECT num_cores FROM cpu_cores LIMIT 1
-		// Twice the number of cores because we (Node process) do other processing between each PostgreSQL query. Also, there is latency between Node and the PostgreSQL machine, especially with a managed DB.
-		osCpus().length * 2
 
 // Upper bound for acquiring a connection & for each matching query. Without it, a query on a connection that died mid-flight never settles, which blocks the processing of the Realtime feed indefinitely.
 const MATCH_DB_TIMEOUT_MS = process.env.MATCH_DB_TIMEOUT
@@ -117,8 +106,6 @@ const createParseAndProcessFeed = async (
 		metricsRegister,
 	})
 
-	const runConcurrenctly = pLimit(MATCH_CONCURRENCY)
-
 	const _logger = createLogger('match-feed-message', MATCHING_LOG_LEVEL)
 	const matchFeedMessage = async (
 		feedMessage: FeedMessage,
@@ -192,7 +179,7 @@ const createParseAndProcessFeed = async (
 				)
 			}
 
-			return runConcurrenctly(matchFeedEntity)
+			return runMatching(matchFeedEntity)
 		}
 
 		const t0 = performance.now()
@@ -258,8 +245,9 @@ const createParseAndProcessFeed = async (
 		startCleaningOldStoredStopTimeUpdates()
 
 	const stop = async () => {
-		await db.end()
 		stopCleaningOldStopTimeUpdatesTimer()
+		scheduleLookupCache.clear(db)
+		await db.end()
 	}
 
 	const checkIfHealthy = async () => {

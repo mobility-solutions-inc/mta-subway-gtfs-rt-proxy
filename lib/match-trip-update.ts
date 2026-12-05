@@ -179,6 +179,7 @@ const createMatchTripUpdate = (cfg: MatchConfig) => {
 				trip_id: realtimeTripId,
 				stop_id: someStopId,
 				stop_sequence: stopSequence,
+				scheduleFeedDigest,
 				scheduleFeedDigestSlice,
 				db,
 				isMatch,
