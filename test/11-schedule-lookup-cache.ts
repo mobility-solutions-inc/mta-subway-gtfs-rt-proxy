@@ -17,7 +17,7 @@ test('lookups isolate full digests, pools and every query parameter', async () =
 	for (const owner of owners) {
 		for (const digest of ['same-prefix-a', 'same-prefix-b']) {
 			for (const query of ['route,date,stop,seq=1', 'route,date,stop,seq=2']) {
-				const load = async () => [row(String(++calls))]
+				const load = () => Promise.resolve([row(String(++calls))])
 				const first = await cache.load(owner, digest, query, load)
 				first[0].trip_id = 'mutated by caller'
 				strictEqual(
@@ -34,9 +34,9 @@ test('coalesces concurrent queries including empty misses; retries failures', as
 	const cache = new ScheduleLookupCache(2, 2)
 	const owner = {}
 	let calls = 0
-	const load = async () => {
+	const load = () => {
 		calls++
-		return []
+		return Promise.resolve([])
 	}
 	deepStrictEqual(
 		await Promise.all(
@@ -53,7 +53,9 @@ test('coalesces concurrent queries including empty misses; retries failures', as
 		}),
 	)
 	deepStrictEqual(
-		await cache.load(owner, 'digest', 'error', async () => [row('retry')]),
+		await cache.load(owner, 'digest', 'error', () =>
+			Promise.resolve([row('retry')]),
+		),
 		[row('retry')],
 	)
 })
@@ -62,15 +64,15 @@ test('evicts least recently used entries under both global bounds', async () => 
 	const cache = new ScheduleLookupCache(2, 3)
 	const owner = {}
 	let calls = 0
-	const load = async () => [row(String(++calls)), row('second')]
+	const load = () => Promise.resolve([row(String(++calls)), row('second')])
 	await cache.load(owner, 'digest', 'a', load)
 	await cache.load(owner, 'digest', 'b', load) // row cap evicts a
 	await cache.load(owner, 'digest', 'a', load)
 	strictEqual(calls, 3)
 	const emptyCache = new ScheduleLookupCache(2, 3)
-	const miss = async () => {
+	const miss = () => {
 		calls++
-		return []
+		return Promise.resolve([])
 	}
 	for (const key of ['a', 'b', 'a', 'c', 'a'])
 		await emptyCache.load(owner, 'digest', key, miss)
@@ -86,9 +88,9 @@ test('does not cache oversized results, disabled caches or failed fills after cl
 	]) {
 		let calls = 0
 		const owner = {}
-		const load = async () => {
+		const load = () => {
 			calls++
-			return [row('a'), row('b')]
+			return Promise.resolve([row('a'), row('b')])
 		}
 		await cache.load(owner, 'digest', 'key', load)
 		await cache.load(owner, 'digest', 'key', load)
@@ -111,12 +113,16 @@ test('does not cache oversized results, disabled caches or failed fills after cl
 	resolve([row('old')])
 	await pending
 	deepStrictEqual(
-		await cache.load(owner, 'digest', 'key', async () => [row('new')]),
+		await cache.load(owner, 'digest', 'key', () =>
+			Promise.resolve([row('new')]),
+		),
 		[row('new')],
 	)
 	cache.clear(owner)
 	deepStrictEqual(
-		await cache.load(owner, 'digest', 'key', async () => [row('reopened')]),
+		await cache.load(owner, 'digest', 'key', () =>
+			Promise.resolve([row('reopened')]),
+		),
 		[row('reopened')],
 	)
 })
