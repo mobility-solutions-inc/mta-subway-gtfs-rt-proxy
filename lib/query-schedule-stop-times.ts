@@ -116,7 +116,7 @@ LIMIT $7
 	return {
 		// allow `pg` to create a prepared statement
 		name: [
-			queryTripStopTimes ? 'candidate_trip_' : 'candidate_stop_times_',
+			queryTripStopTimes ? 'v2_trip_' : 'v2_st_',
 			matchLimit,
 			'_',
 			tripStopTimesLimit,
