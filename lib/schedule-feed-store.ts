@@ -1,4 +1,5 @@
 import { ok } from 'node:assert'
+import { webcrypto } from 'node:crypto'
 import type { Pool, PoolClient } from 'pg'
 import { Gauge } from 'prom-client'
 
@@ -75,6 +76,10 @@ const ensureScheduleFeedStore = async () => {
 			ALTER TABLE schedule_feed_archives
 			ADD COLUMN IF NOT EXISTS last_checked_at TIMESTAMPTZ
 		`)
+		// Metadata only: never scan/backfill the stored ZIP column at startup.
+		await db.query(
+			'ALTER TABLE schedule_feed_archives ADD COLUMN IF NOT EXISTS archive_sha256 TEXT',
+		)
 		await db.query(`
 			UPDATE schedule_feed_archives
 			SET last_checked_at = imported_at
@@ -133,6 +138,9 @@ const storeScheduleFeedArchive = async (
 	await ensureScheduleFeedStore()
 	const { dbName, etag, feedDigest, feedZip, importedAt, lastModified } = cfg
 	const db = client ?? (await getStoreDb())
+	const archiveSha256 = Buffer.from(
+		await webcrypto.subtle.digest('SHA-256', new Uint8Array(feedZip)),
+	).toString('hex')
 	await db.query(
 		`
 				INSERT INTO schedule_feed_archives (
@@ -142,18 +150,28 @@ const storeScheduleFeedArchive = async (
 					feed_zip,
 					etag,
 					last_modified,
-					last_checked_at
+					last_checked_at,
+					archive_sha256
 				)
-				VALUES ($1, $2, to_timestamp($3), $4, $5, $6, now())
+				VALUES ($1, $2, to_timestamp($3), $4, $5, $6, now(), $7)
 				ON CONFLICT (feed_digest) DO UPDATE SET
 					db_name = EXCLUDED.db_name,
 					imported_at = EXCLUDED.imported_at,
 					feed_zip = EXCLUDED.feed_zip,
 					etag = EXCLUDED.etag,
 					last_modified = EXCLUDED.last_modified,
-					last_checked_at = EXCLUDED.last_checked_at
+					last_checked_at = EXCLUDED.last_checked_at,
+					archive_sha256 = EXCLUDED.archive_sha256
 			`,
-		[feedDigest, dbName, importedAt, feedZip, etag, lastModified],
+		[
+			feedDigest,
+			dbName,
+			importedAt,
+			feedZip,
+			etag,
+			lastModified,
+			archiveSha256,
+		],
 	)
 	if (!client) await refreshArchiveMetrics(true)
 }
@@ -191,17 +209,44 @@ const getScheduleFeedValidators = async () => {
 	const { rows } = await db.query<{
 		etag: string | null
 		last_modified: string | null
+		archive_sha256: string | null
 	}>(`
-			SELECT etag, last_modified
+			SELECT etag, last_modified, archive_sha256
 			FROM schedule_feed_archives
 			ORDER BY imported_at DESC
 			LIMIT 1
 		`)
 	const [latest] = rows
 	return {
-		etag: latest?.etag ?? null,
-		lastModified: latest?.last_modified ?? null,
+		// One normal upstream poll fetches bytes on upgrade; never scan old
+		// ZIPs from Postgres or add an extra matcher to recover this metadata.
+		etag: latest?.archive_sha256 ? latest.etag : null,
+		lastModified: latest?.archive_sha256 ? latest.last_modified : null,
 	}
+}
+
+/** Small indexed metadata read; neither ZIP reads nor lease renewal. */
+const readScheduleFeedArchive = async (feedDigest: string) => {
+	await ensureScheduleFeedStore()
+	const db = await getStoreDb()
+	const { rows } = await db.query<{
+		feed_digest: string
+		archive_sha256: string | null
+		etag: string | null
+		last_modified: string | null
+	}>(
+		'SELECT feed_digest, archive_sha256, etag, last_modified FROM schedule_feed_archives WHERE feed_digest=$1',
+		[feedDigest],
+	)
+	const row = rows[0]
+	return row?.archive_sha256 && /^[a-f0-9]{64}$/.test(row.archive_sha256)
+		? {
+				feedDigest: row.feed_digest,
+				sha256: row.archive_sha256,
+				etag: row.etag,
+				lastModified: row.last_modified,
+			}
+		: null
 }
 
 const listScheduleFeedArchives = async (): Promise<ScheduleFeedArchive[]> => {
@@ -419,6 +464,7 @@ export {
 	getScheduleFeedValidators,
 	isScheduleFeedDigestRetained,
 	listScheduleFeedArchives,
+	readScheduleFeedArchive,
 	markLatestScheduleFeedChecked,
 	markScheduleFeedRequested,
 	storeScheduleFeedArchive,

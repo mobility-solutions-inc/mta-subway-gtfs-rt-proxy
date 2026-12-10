@@ -7,6 +7,7 @@ import {
 	DuplicateAggregateEntityError,
 } from '../lib/aggregate-gtfs-rt.js'
 import { NYCT_SUBWAY_FEED } from '../lib/feeds.js'
+import { serveFeed } from '../lib/serve-gtfs-rt.js'
 
 const tripEntity = (id: string, routeId: string): FeedEntity => ({
 	id,
@@ -51,6 +52,70 @@ const feed = (
 		},
 	},
 	entity,
+})
+
+test('history requires every original source clock, even when the aggregate keeps updating', () => {
+	let now = 1_700_000_000_000
+	const aggregate = createAggregateFeed({
+		aggregateFeedName: 'history-clock-test',
+		expectedSourceNames: ['a', 'b'],
+		scheduleFeedDigestSlice: 'h',
+		now: () => now,
+	})
+	aggregate.setSourceFeed('a', feed([], now / 1000, 'A'))
+	strictEqual(aggregate.hasFreshSources(), false)
+	aggregate.setSourceFeed('b', feed([], now / 1000, 'B'))
+	strictEqual(aggregate.hasFreshSources(), true)
+	now += 121_000
+	const result = aggregate.setSourceFeed('a', feed([], now / 1000, 'A'))
+	ok(result)
+	strictEqual(Number(result.header.timestamp), now / 1000)
+	strictEqual(aggregate.isReady(), true)
+	strictEqual(aggregate.hasFreshSources(), false)
+	aggregate.setSourceFeed('b', feed([], now / 1000, 'B'))
+	strictEqual(aggregate.hasFreshSources(), true)
+})
+
+test('history freshness belongs to the published buffer and aggregation failures close the gate', async () => {
+	let now = 1_700_000_000_000
+	const aggregate = createAggregateFeed({
+		aggregateFeedName: 'published-history-test',
+		expectedSourceNames: ['a', 'b'],
+		scheduleFeedDigestSlice: 'i',
+		now: () => now,
+	})
+	const served = serveFeed({
+		scheduleFeedDigest: '12345678',
+		scheduleFeedDigestSlice: 'i',
+	})
+	aggregate.setSourceFeed('a', feed([tripEntity('one', 'A')], now / 1000, 'A'))
+	const initial = aggregate.setSourceFeed(
+		'b',
+		feed([tripEntity('two', 'B')], now / 1000, 'B'),
+	)!
+	served.setFeed(initial)
+	strictEqual(served.isReady(aggregate.isHistoryReady), true)
+	now += 121_000
+	aggregate.setSourceFeed('a', feed([tripEntity('one', 'A')], now / 1000, 'A'))
+	const replacement = aggregate.setSourceFeed(
+		'b',
+		feed([tripEntity('two', 'B')], now / 1000, 'B'),
+	)!
+	const pending = served.setFeedCooperatively(replacement)
+	strictEqual(aggregate.hasFreshSources(), true)
+	strictEqual(served.isReady(aggregate.isHistoryReady), false)
+	await pending
+	strictEqual(served.isReady(aggregate.isHistoryReady), true)
+	throws(
+		() =>
+			aggregate.setSourceFeed(
+				'b',
+				feed([tripEntity('one', 'A')], now / 1000, 'A'),
+			),
+		DuplicateAggregateEntityError,
+	)
+	strictEqual(aggregate.hasFreshSources(), true)
+	strictEqual(served.isReady(aggregate.isHistoryReady), false)
 })
 
 test('subway configuration uses the combined numeric source for 7 service', () => {

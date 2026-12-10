@@ -3,6 +3,7 @@ import { createServer as createHttpServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { Counter } from 'prom-client'
 
+import type { HistoryReadyFeed } from './lib/history-latest-feed.js'
 import type { FeedEntityType } from './lib/serve-gtfs-rt.js'
 import type {
 	HttpRequest,
@@ -16,6 +17,7 @@ import {
 } from './lib/cloudwatch-metrics.js'
 import { ALL_FEEDS } from './lib/feeds.js'
 import { startFetchingRealtimeFeed } from './lib/fetch-realtime-feed.js'
+import { serveLatestHistoryFeed } from './lib/history-latest-feed.js'
 import { createLogger } from './lib/logger.js'
 import { createParseAndProcessFeed } from './lib/match.js'
 import {
@@ -32,6 +34,7 @@ import {
 	getScheduleFeedArchive,
 	listScheduleFeedArchives,
 	markScheduleFeedRequested,
+	readScheduleFeedArchive,
 } from './lib/schedule-feed-store.js'
 import { serveFeed } from './lib/serve-gtfs-rt.js'
 
@@ -63,6 +66,8 @@ interface FeedHandler {
 }
 
 interface ScheduleFeedHandlers {
+	historyFeed: HistoryReadyFeed | null
+	refreshHistoryBinding: () => Promise<void>
 	checkIfHealthy: () => Promise<boolean>
 	closeConnections: () => Promise<void>
 	databaseName: string
@@ -164,6 +169,8 @@ const createService = async (opt: CreateServiceOptions = {}) => {
 		// Note: Prometheus stores time series per combination of label values, so having labels with a high or even unbound cardinality is a problem. We still want to be able to tell the schedule databases' metrics apart in the monitoring system, so we add the first hex digit (with a cardinality of 16) of the GTFS Schedule feed's hash as a label.
 		// see also https://www.robustperception.io/cardinality-is-key/
 		const scheduleFeedDigestSlice = scheduleFeedDigest.slice(0, 1)
+		// Fail before allocating a matcher/listeners if metadata storage is down.
+		const archive = await readScheduleFeedArchive(scheduleFeedDigest)
 
 		const {
 			parseAndProcessFeed: parseAndMatchRealtimeFeed,
@@ -185,6 +192,7 @@ const createService = async (opt: CreateServiceOptions = {}) => {
 		const {
 			setFeedCooperatively: setAggregateFeedMessage,
 			onRequest: serveAggregateFeedOnRequest,
+			isReady: aggregateIsReady,
 		} = serveFeed({
 			scheduleFeedDigest,
 			scheduleFeedDigestSlice,
@@ -341,12 +349,34 @@ const createService = async (opt: CreateServiceOptions = {}) => {
 			isStalled: () => false,
 		})
 
-		feedHandlersByScheduleFeedDigest.set(scheduleFeedDigest, {
+		const historyFeedFor = (
+			archive: Awaited<ReturnType<typeof readScheduleFeedArchive>>,
+		): HistoryReadyFeed | null =>
+			archive
+				? {
+						binding: {
+							digest: scheduleFeedDigest,
+							sha256: archive.sha256,
+							etag: archive.etag,
+							lastModified: archive.lastModified,
+						},
+						isReady: () => aggregateIsReady(aggregateFeed.isHistoryReady),
+						serve: serveAggregateFeedOnRequest,
+					}
+				: null
+		const handlers: ScheduleFeedHandlers = {
+			historyFeed: historyFeedFor(archive),
+			refreshHistoryBinding: async () => {
+				handlers.historyFeed = historyFeedFor(
+					await readScheduleFeedArchive(scheduleFeedDigest),
+				)
+			},
 			feedHandlers,
 			closeConnections: stopMatchingRealtimeFeed,
 			checkIfHealthy: checkIfMatcherIsHealthy,
 			databaseName: scheduleDatabaseName,
-		})
+		}
+		feedHandlersByScheduleFeedDigest.set(scheduleFeedDigest, handlers)
 	}
 
 	// todo: isn't this function called only after the database has been (attempted to get) removed? why close client connections then? solving this properly needs v5 of postgis-gtfs-importer.
@@ -425,6 +455,11 @@ const createService = async (opt: CreateServiceOptions = {}) => {
 				const existingHandlers =
 					feedHandlersByScheduleFeedDigest.get(scheduleFeedDigest)
 				if (
+					existingHandlers?.databaseName === scheduleDatabaseName &&
+					existingHandlers.historyFeed === null
+				)
+					await existingHandlers.refreshHistoryBinding()
+				if (
 					existingHandlers &&
 					existingHandlers.databaseName !== scheduleDatabaseName
 				) {
@@ -485,6 +520,29 @@ const createService = async (opt: CreateServiceOptions = {}) => {
 		const url = new URL(req.url ?? '/', 'http://localhost')
 		const pathComponents =
 			url.pathname === '/' ? [] : url.pathname.slice(1).split('/')
+		if (
+			pathComponents[0] === 'history' &&
+			pathComponents.length === 3 &&
+			pathComponents[1] === scheduleFeedName &&
+			(pathComponents[2] === 'trip-updates' ||
+				pathComponents[2] === 'vehicle-positions')
+		) {
+			if (req.method !== 'GET' && req.method !== 'HEAD') {
+				res.writeHead(405, { allow: 'GET, HEAD' }).end()
+				return
+			}
+			serveLatestHistoryFeed(
+				req,
+				res,
+				pathComponents[2],
+				currentDatabases.flatMap(({ feedDigest }) => {
+					const feed =
+						feedHandlersByScheduleFeedDigest.get(feedDigest)?.historyFeed
+					return feed ? [feed] : []
+				}),
+			)
+			return
+		}
 
 		// /feeds
 		if (pathComponents[0] === 'feeds' && pathComponents.length === 1) {

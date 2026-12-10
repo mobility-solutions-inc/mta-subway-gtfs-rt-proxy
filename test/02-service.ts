@@ -1,4 +1,5 @@
 import { ok, strictEqual } from 'node:assert'
+import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { afterEach, beforeEach, test } from 'node:test'
@@ -34,10 +35,66 @@ const BAR_FEED = readFileSync(
 	new URL(import.meta.resolve('../../test/bar.gtfs.zip')).pathname,
 )
 
+const assertLatestHistoryFeed = async (
+	port: number,
+	digest: string,
+	zip: Buffer,
+) => {
+	const db = await connectToPostgres()
+	try {
+		const leases = () =>
+			db.query(
+				'SELECT first_requested_at, last_requested_at FROM schedule_feed_archives WHERE feed_digest=$1',
+				[digest],
+			)
+		const before = await leases()
+		for (const entityType of ['trip-updates', 'vehicle-positions']) {
+			let response = await ky(
+				`http://localhost:${port}/history/nyct_subway/${entityType}`,
+				{ retry: 0, throwHttpErrors: false },
+			)
+			for (
+				let attempt = 0;
+				response.status === 503 && attempt < 20;
+				attempt++
+			) {
+				await new Promise((resolve) => setTimeout(resolve, 100))
+				response = await ky(
+					`http://localhost:${port}/history/nyct_subway/${entityType}`,
+					{ retry: 0, throwHttpErrors: false },
+				)
+			}
+			strictEqual(response.status, 200)
+			strictEqual(response.headers.get('x-ontra-schedule-digest'), digest)
+			strictEqual(
+				response.headers.get('x-ontra-schedule-sha256'),
+				createHash('sha256').update(zip).digest('hex'),
+			)
+			const feed = FeedMessage.decode(Buffer.from(await response.arrayBuffer()))
+			ok(feed.entity.length > 0)
+			ok(
+				feed.entity.every((entity) =>
+					entityType === 'trip-updates'
+						? !!entity.trip_update
+						: !!entity.vehicle,
+				),
+			)
+		}
+		strictEqual(
+			JSON.stringify((await leases()).rows),
+			JSON.stringify(before.rows),
+			'history reads must not renew schedule matcher leases',
+		)
+	} finally {
+		await promisify(db.end.bind(db))()
+	}
+}
+
 const serveFile = async (filename: string) => {
 	let file: Buffer | null = null
 	let version = 0
 	let notModifiedRequests = 0
+	const requestValidators: (string | string[] | undefined)[] = []
 	const setFile = (newFile: Buffer) => {
 		file = newFile
 		version++
@@ -48,6 +105,7 @@ const serveFile = async (filename: string) => {
 	) => {
 		const { pathname } = new URL(req.url ?? '/', 'http://example.org')
 		if (pathname === '/' + filename && file !== null) {
+			requestValidators.push(req.headers['if-none-match'])
 			const etag = `"${filename}-${version}"`
 			res.setHeader('etag', etag)
 			if (req.headers['if-none-match'] === etag) {
@@ -75,6 +133,7 @@ const serveFile = async (filename: string) => {
 	)
 	return {
 		getNotModifiedRequestCount: () => notModifiedRequests,
+		getRequestValidators: () => requestValidators,
 		port: address.port,
 		stop: async () => {
 			await new Promise<void>((resolve, reject) => {
@@ -363,6 +422,7 @@ test('importing Schedule feed, matching & serving Realtime feed works', async ()
 	const {
 		port: scheduleFeedPort,
 		getNotModifiedRequestCount,
+		getRequestValidators,
 		stop: stopServingScheduleFeed,
 		setFile: setScheduleFeed,
 	} = await serveFile('gtfs.zip')
@@ -413,7 +473,15 @@ test('importing Schedule feed, matching & serving Realtime feed works', async ()
 
 	setScheduleFeed(FOO_FEED)
 	let scheduleFeedDigest = ''
-	setRealtimeFeed(encodeFeedMessage(feedMessage0))
+	setRealtimeFeed(
+		encodeFeedMessage({
+			...feedMessage0,
+			header: {
+				...feedMessage0.header,
+				timestamp: Math.floor(Date.now() / 1000),
+			},
+		}),
+	)
 
 	const staleScheduleDatabaseName = `${SCHEDULE_FEED_DB_NAME_PREFIX}${scheduleFeedName}_missing`
 	{
@@ -434,6 +502,30 @@ test('importing Schedule feed, matching & serving Realtime feed works', async ()
 		)
 		await promisify(db.end.bind(db))()
 	}
+
+	// Upgrade a populated service whose HTTP validators still match, but whose
+	// new checksum column is empty. Bootstrap must reuse its existing matcher.
+	await execa(
+		process.execPath,
+		[
+			'--input-type=module',
+			'-e',
+			`
+    import {readFileSync} from 'node:fs';
+    import {importDownloadedScheduleFeed} from ${JSON.stringify(new URL('../lib/refresh-schedule-feeds.js', import.meta.url).href)};
+    import {storeScheduleFeedArchive,closeScheduleFeedStore} from ${JSON.stringify(new URL('../lib/schedule-feed-store.js', import.meta.url).href)};
+    import {connectToPostgres} from ${JSON.stringify(new URL('../lib/db.js', import.meta.url).href)};
+    const feedZip=readFileSync(${JSON.stringify(new URL('../../test/foo.gtfs.zip', import.meta.url).pathname)});
+    const result=(await importDownloadedScheduleFeed({feedName:'nyct_subway',feedZip})).newImport;
+    if(!result)throw new Error('seed_import_missing');
+    await storeScheduleFeedArchive({...result,feedZip,etag:'"gtfs.zip-1"',lastModified:null});
+    const db=await connectToPostgres();
+    await db.query('UPDATE schedule_feed_archives SET archive_sha256=NULL WHERE feed_digest=$1',[result.feedDigest]);
+    await db.end();await closeScheduleFeedStore();
+  `,
+		],
+		{ env: { ...process.env, ...env } },
+	)
 
 	// todo: pass in `now`?
 	const pServiceProcess = execa(process.execPath, [PATH_TO_SERVICE], {
@@ -526,6 +618,12 @@ test('importing Schedule feed, matching & serving Realtime feed works', async ()
 					scheduleFeedDigest,
 				})
 			strictEqual(tripUpdateEntities.length, 1)
+			await assertLatestHistoryFeed(port, scheduleFeedDigest, FOO_FEED)
+			strictEqual(
+				getRequestValidators()[0],
+				undefined,
+				'an upgrade fetches the current ZIP once despite matching old validators',
+			)
 			ok(tripUpdateEntities[0]?.trip_update)
 			const { entity: vehiclePositionEntities } =
 				await fetchAndParseMatchedRealtimeFeed({
@@ -561,11 +659,11 @@ test('importing Schedule feed, matching & serving Realtime feed works', async ()
 			const scheduleFeedImported = metricData(
 				metrics.schedule_feed_imported_boolean,
 			).find(({ labels: l }) => l.feed_name === scheduleFeedName)
-			// imported for the first time
+			// Bootstrap reused the seeded schedule instead of importing a new one.
 			strictEqual(
 				scheduleFeedImported?.value,
-				1,
-				'schedule_feed_imported_boolean should be 1',
+				0,
+				'bootstrap should reuse the existing schedule database',
 			)
 
 			checkTripUpdatesMatchingSuccessesAndFailures(
@@ -694,7 +792,15 @@ test('importing Schedule feed, matching & serving Realtime feed works', async ()
 		)
 
 		// modify realtime feed, check matching with BAR_FEED again
-		setRealtimeFeed(encodeFeedMessage(feedMessage1))
+		setRealtimeFeed(
+			encodeFeedMessage({
+				...feedMessage1,
+				header: {
+					...feedMessage1.header,
+					timestamp: Math.floor(Date.now() / 1000),
+				},
+			}),
+		)
 		// todo: trigger & get notified about realtime fetching instead of waiting
 		await new Promise((r) => setTimeout(r, 3_000))
 		{
