@@ -81,10 +81,12 @@ const serveFeed = (cfg: ServeFeedConfig) => {
 	let vehiclePositionsFeed: Buffer | null = null
 	let timeModified = new Date(0)
 	let etag: string | null = null
+	let publishedMessage: FeedMessage | null = null
 
 	let publication = 0
-	const publish = (buffers: [Buffer, Buffer, Buffer]) => {
+	const publish = (buffers: [Buffer, Buffer, Buffer], message: FeedMessage) => {
 		;[feed, tripUpdatesFeed, vehiclePositionsFeed] = buffers
+		publishedMessage = message
 		timeModified = new Date()
 		encodedFeedSizeBytes.set(
 			{ schedule_feed_digest: scheduleFeedDigestSlice },
@@ -108,11 +110,14 @@ const serveFeed = (cfg: ServeFeedConfig) => {
 	const setFeed = (message: FeedMessage) => {
 		publication++
 		const [all, updates, positions] = variants(message)
-		publish([
-			encodeFeedMessage(all),
-			encodeFeedMessage(updates),
-			encodeFeedMessage(positions),
-		])
+		publish(
+			[
+				encodeFeedMessage(all),
+				encodeFeedMessage(updates),
+				encodeFeedMessage(positions),
+			],
+			message,
+		)
 	}
 	const setFeedCooperatively = async (message: FeedMessage) => {
 		const version = ++publication
@@ -124,7 +129,7 @@ const serveFeed = (cfg: ServeFeedConfig) => {
 		]
 		// Concurrent source updates can finish encoding out of order. Publish
 		// all three variants together, only if this is still the newest request.
-		if (version === publication) publish(buffers)
+		if (version === publication) publish(buffers, message)
 	}
 
 	// modeled after https://github.com/derhuerst/hafas-gtfs-rt-feed/blob/8.2.3/lib/serve.js#L172-L177
@@ -160,7 +165,10 @@ const serveFeed = (cfg: ServeFeedConfig) => {
 		setFeed,
 		setFeedCooperatively,
 		onRequest,
-		isReady: () => feed !== null,
+		isReady: (accept?: (message: FeedMessage) => boolean) =>
+			feed !== null &&
+			publishedMessage !== null &&
+			(accept?.(publishedMessage) ?? true),
 	}
 }
 

@@ -178,6 +178,7 @@ const createAggregateFeed = (cfg: AggregateFeedConfig) => {
 	)
 
 	const feedsBySourceName = new Map<string, FeedMessage>()
+	const sourceClocksByAggregate = new WeakMap<FeedMessage, number[]>()
 	let ready = false
 	const metricLabels = {
 		feed_name: aggregateFeedName,
@@ -230,6 +231,12 @@ const createAggregateFeed = (cfg: AggregateFeedConfig) => {
 				now(),
 			)
 			ready = true
+			sourceClocksByAggregate.set(
+				aggregate,
+				expectedSourceNames.map((name) =>
+					Number(feedsBySourceName.get(name)?.header.timestamp),
+				),
+			)
 			aggregateFeedReady.set(metricLabels, 1)
 			return aggregate
 		} catch (error: unknown) {
@@ -240,6 +247,20 @@ const createAggregateFeed = (cfg: AggregateFeedConfig) => {
 	}
 
 	return {
+		// Check the clocks captured with the published message, not mutable pending
+		// sources. Cooperative encoding may still be replacing an older buffer.
+		isHistoryReady: (published: FeedMessage) =>
+			ready &&
+			(sourceClocksByAggregate.get(published)?.every((timestamp) => {
+				const age = now() / 1000 - timestamp
+				return (
+					Number.isFinite(timestamp) &&
+					timestamp > 0 &&
+					age >= -30 &&
+					age <= 120
+				)
+			}) ??
+				false),
 		// A fresh aggregate clock cannot prove that every source group is fresh.
 		hasFreshSources: () =>
 			expectedSourceNames.every((name) => {

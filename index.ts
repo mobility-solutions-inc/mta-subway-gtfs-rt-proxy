@@ -360,8 +360,7 @@ const createService = async (opt: CreateServiceOptions = {}) => {
 							etag: archive.etag,
 							lastModified: archive.lastModified,
 						},
-						isReady: () =>
-							aggregateIsReady() && aggregateFeed.hasFreshSources(),
+						isReady: () => aggregateIsReady(aggregateFeed.isHistoryReady),
 						serve: serveAggregateFeedOnRequest,
 					}
 				: null
