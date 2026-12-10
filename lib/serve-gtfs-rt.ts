@@ -160,6 +160,7 @@ const serveFeed = (cfg: ServeFeedConfig) => {
 		setFeed,
 		setFeedCooperatively,
 		onRequest,
+		isReady: () => feed !== null,
 	}
 }
 

@@ -53,6 +53,28 @@ const feed = (
 	entity,
 })
 
+test('history requires every original source clock, even when the aggregate keeps updating', () => {
+	let now = 1_700_000_000_000
+	const aggregate = createAggregateFeed({
+		aggregateFeedName: 'history-clock-test',
+		expectedSourceNames: ['a', 'b'],
+		scheduleFeedDigestSlice: 'h',
+		now: () => now,
+	})
+	aggregate.setSourceFeed('a', feed([], now / 1000, 'A'))
+	strictEqual(aggregate.hasFreshSources(), false)
+	aggregate.setSourceFeed('b', feed([], now / 1000, 'B'))
+	strictEqual(aggregate.hasFreshSources(), true)
+	now += 121_000
+	const result = aggregate.setSourceFeed('a', feed([], now / 1000, 'A'))
+	ok(result)
+	strictEqual(Number(result.header.timestamp), now / 1000)
+	strictEqual(aggregate.isReady(), true)
+	strictEqual(aggregate.hasFreshSources(), false)
+	aggregate.setSourceFeed('b', feed([], now / 1000, 'B'))
+	strictEqual(aggregate.hasFreshSources(), true)
+})
+
 test('subway configuration uses the combined numeric source for 7 service', () => {
 	deepStrictEqual(
 		NYCT_SUBWAY_FEED.realtimeFeeds.map(({ realtimeFeedName }) =>

@@ -240,6 +240,18 @@ const createAggregateFeed = (cfg: AggregateFeedConfig) => {
 	}
 
 	return {
+		// A fresh aggregate clock cannot prove that every source group is fresh.
+		hasFreshSources: () =>
+			expectedSourceNames.every((name) => {
+				const timestamp = Number(feedsBySourceName.get(name)?.header.timestamp)
+				const age = now() / 1000 - timestamp
+				return (
+					Number.isFinite(timestamp) &&
+					timestamp > 0 &&
+					age >= -30 &&
+					age <= 120
+				)
+			}),
 		getMissingSourceNames: () =>
 			expectedSourceNames.filter((name) => !feedsBySourceName.has(name)),
 		isReady: () => ready,
