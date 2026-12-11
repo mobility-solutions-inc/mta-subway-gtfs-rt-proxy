@@ -22,21 +22,23 @@ export class HistoryScheduleCache {
 		this.sawDownload = true
 		if (
 			zip.length === 0 ||
-			zip.length > MAX_HISTORY_SCHEDULE_BYTES ||
 			createHash('sha256').update(zip).digest('hex') !== binding.sha256
 		) {
 			return false
 		}
+		// A proven new binding must advance even when its bytes exceed the cap.
+		// Otherwise an old packaging alias could remain selected for this digest.
+		this.latest.delete(binding.digest)
+		this.latest.set(binding.digest, binding)
+		while (this.latest.size > MAX_HISTORY_SCHEDULES) {
+			this.latest.delete(this.latest.keys().next().value!)
+		}
+		if (zip.length > MAX_HISTORY_SCHEDULE_BYTES) return false
 		this.archives.delete(binding.sha256)
 		this.archives.set(binding.sha256, { binding, zip })
-		this.latest.set(binding.digest, binding)
 		while (this.archives.size > MAX_HISTORY_SCHEDULES) {
 			const oldest = this.archives.keys().next().value!
-			const evicted = this.archives.get(oldest)!
 			this.archives.delete(oldest)
-			if (this.latest.get(evicted.binding.digest)?.sha256 === oldest) {
-				this.latest.delete(evicted.binding.digest)
-			}
 		}
 		return true
 	}

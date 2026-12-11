@@ -196,10 +196,51 @@ test('normal-download cache bounds bytes and versions without refreshing the bin
 	strictEqual(cache.latestBinding(original.digest)?.sha256, alias.sha256)
 	remember('22222222', 'next timetable')
 	strictEqual(cache.get(alias), null)
+	strictEqual(cache.latestBinding(original.digest)?.sha256, alias.sha256)
+	remember('33333333', 'third timetable')
 	strictEqual(cache.latestBinding(original.digest), null)
 	strictEqual(cache.remember(original, Buffer.from('corrupt')), false)
 	strictEqual(
 		cache.remember(original, Buffer.alloc(MAX_HISTORY_SCHEDULE_BYTES + 1)),
 		false,
 	)
+})
+
+test('an oversized same-digest replacement advances the binding and reports a gap', async () => {
+	const cache = new HistoryScheduleCache()
+	const oldZip = Buffer.from('old packaging')
+	const binding = {
+		digest: '11111111',
+		sha256: createHash('sha256').update(oldZip).digest('hex'),
+		etag: null,
+		lastModified: null,
+	}
+	cache.remember(binding, oldZip)
+	const replacement = Buffer.alloc(MAX_HISTORY_SCHEDULE_BYTES + 1)
+	const replacedBinding = {
+		...binding,
+		sha256: createHash('sha256').update(replacement).digest('hex'),
+	}
+	strictEqual(cache.remember(replacedBinding, replacement), false)
+	deepStrictEqual(cache.latestBinding(binding.digest), replacedBinding)
+	const latest: HistoryReadyFeed = {
+		binding: cache.latestBinding(binding.digest)!,
+		isReady: () => true,
+		serve: () => undefined,
+	}
+	const server = createServer((req, res) =>
+		serveLatestHistorySchedule(req, res, [latest], cache),
+	)
+	server.listen(0, '127.0.0.1')
+	await once(server, 'listening')
+	try {
+		const response = await fetch(
+			`http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+		)
+		strictEqual(response.status, 503)
+		strictEqual(response.headers.get('x-ontra-schedule-sha256'), null)
+	} finally {
+		server.closeAllConnections()
+		await new Promise<void>((resolve) => server.close(() => resolve()))
+	}
 })

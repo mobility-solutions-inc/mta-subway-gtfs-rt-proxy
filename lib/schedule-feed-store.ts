@@ -174,11 +174,14 @@ const storeScheduleFeedArchive = async (
 			archiveSha256,
 		],
 	)
-	historyScheduleCache.remember(
-		{ digest: feedDigest, sha256: archiveSha256, etag, lastModified },
-		feedZip,
-	)
-	if (!client) await refreshArchiveMetrics(true)
+	if (!client) {
+		// Transactional historical restores must never enter the normal cache.
+		historyScheduleCache.remember(
+			{ digest: feedDigest, sha256: archiveSha256, etag, lastModified },
+			feedZip,
+		)
+		await refreshArchiveMetrics(true)
+	}
 }
 
 /** A restored history digest must not become the latest upstream timetable. */

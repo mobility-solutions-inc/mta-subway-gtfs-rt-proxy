@@ -3,6 +3,7 @@ import { randomBytes } from 'node:crypto'
 import { test } from 'node:test'
 
 import { connectToPostgres } from '../lib/db.js'
+import { historyScheduleCache } from '../lib/history-schedule-cache.js'
 import {
 	pruneScheduleFeedVersions,
 	queryImportedScheduleFeedVersions,
@@ -65,6 +66,11 @@ test('restored history versions preserve the upstream head and only active pins 
 			importedAt: now - 2 * 86400,
 		}
 		await storeRestoredScheduleFeedArchive(recovery)
+		assert.equal(historyScheduleCache.latestBinding(recovery.feedDigest), null)
+		assert.equal(
+			historyScheduleCache.latestBinding('0c0c0c0c')?.etag,
+			'upstream-etag',
+		)
 		const first = (await listScheduleFeedArchives()).find(
 			(archive) => archive.feedDigest === recovery.feedDigest,
 		)!
