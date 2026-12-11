@@ -17,7 +17,11 @@ import {
 } from './lib/cloudwatch-metrics.js'
 import { ALL_FEEDS } from './lib/feeds.js'
 import { startFetchingRealtimeFeed } from './lib/fetch-realtime-feed.js'
-import { serveLatestHistoryFeed } from './lib/history-latest-feed.js'
+import {
+	serveLatestHistoryFeed,
+	serveLatestHistorySchedule,
+} from './lib/history-latest-feed.js'
+import { historyScheduleCache } from './lib/history-schedule-cache.js'
 import { createLogger } from './lib/logger.js'
 import { createParseAndProcessFeed } from './lib/match.js'
 import {
@@ -454,6 +458,14 @@ const createService = async (opt: CreateServiceOptions = {}) => {
 					newScheduleFeedVersion
 				const existingHandlers =
 					feedHandlersByScheduleFeedDigest.get(scheduleFeedDigest)
+				const cachedBinding =
+					historyScheduleCache.latestBinding(scheduleFeedDigest)
+				if (existingHandlers?.historyFeed && cachedBinding) {
+					existingHandlers.historyFeed = {
+						...existingHandlers.historyFeed,
+						binding: cachedBinding,
+					}
+				}
 				if (
 					existingHandlers?.databaseName === scheduleDatabaseName &&
 					existingHandlers.historyFeed === null
@@ -525,22 +537,23 @@ const createService = async (opt: CreateServiceOptions = {}) => {
 			pathComponents.length === 3 &&
 			pathComponents[1] === scheduleFeedName &&
 			(pathComponents[2] === 'trip-updates' ||
-				pathComponents[2] === 'vehicle-positions')
+				pathComponents[2] === 'vehicle-positions' ||
+				pathComponents[2] === 'schedule.zip')
 		) {
 			if (req.method !== 'GET' && req.method !== 'HEAD') {
 				res.writeHead(405, { allow: 'GET, HEAD' }).end()
 				return
 			}
-			serveLatestHistoryFeed(
-				req,
-				res,
-				pathComponents[2],
-				currentDatabases.flatMap(({ feedDigest }) => {
-					const feed =
-						feedHandlersByScheduleFeedDigest.get(feedDigest)?.historyFeed
-					return feed ? [feed] : []
-				}),
-			)
+			const ready = currentDatabases.flatMap(({ feedDigest }) => {
+				const feed =
+					feedHandlersByScheduleFeedDigest.get(feedDigest)?.historyFeed
+				return feed ? [feed] : []
+			})
+			if (pathComponents[2] === 'schedule.zip') {
+				serveLatestHistorySchedule(req, res, ready, historyScheduleCache)
+				return
+			}
+			serveLatestHistoryFeed(req, res, pathComponents[2], ready)
 			return
 		}
 

@@ -4,6 +4,7 @@ import type { Pool, PoolClient } from 'pg'
 import { Gauge } from 'prom-client'
 
 import { connectToPostgres } from './db.js'
+import { historyScheduleCache } from './history-schedule-cache.js'
 import { register as metricsRegister } from './metrics.js'
 
 const RETENTION_MS = process.env.SCHEDULE_FEED_USED_RETENTION
@@ -173,7 +174,14 @@ const storeScheduleFeedArchive = async (
 			archiveSha256,
 		],
 	)
-	if (!client) await refreshArchiveMetrics(true)
+	if (!client) {
+		// Transactional historical restores must never enter the normal cache.
+		historyScheduleCache.remember(
+			{ digest: feedDigest, sha256: archiveSha256, etag, lastModified },
+			feedZip,
+		)
+		await refreshArchiveMetrics(true)
+	}
 }
 
 /** A restored history digest must not become the latest upstream timetable. */
@@ -210,14 +218,23 @@ const getScheduleFeedValidators = async () => {
 		etag: string | null
 		last_modified: string | null
 		archive_sha256: string | null
+		feed_digest: string
 	}>(`
-			SELECT etag, last_modified, archive_sha256
+			SELECT etag, last_modified, archive_sha256, feed_digest
 			FROM schedule_feed_archives
 			ORDER BY imported_at DESC
 			LIMIT 1
 		`)
 	const [latest] = rows
 	return {
+		binding: latest?.archive_sha256
+			? {
+					digest: latest.feed_digest,
+					sha256: latest.archive_sha256,
+					etag: latest.etag,
+					lastModified: latest.last_modified,
+				}
+			: null,
 		// One normal upstream poll fetches bytes on upgrade; never scan old
 		// ZIPs from Postgres or add an extra matcher to recover this metadata.
 		etag: latest?.archive_sha256 ? latest.etag : null,

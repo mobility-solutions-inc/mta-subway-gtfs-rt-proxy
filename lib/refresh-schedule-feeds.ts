@@ -1,4 +1,5 @@
 import { ok } from 'node:assert'
+import { createHash } from 'node:crypto'
 import { createServer } from 'node:http'
 import { createRequire } from 'node:module'
 import { dirname } from 'node:path'
@@ -28,6 +29,7 @@ import {
 	s3HistoryObjectReader,
 	verifyHistoryImportDigest,
 } from './history-pinned-schedules.js'
+import { historyScheduleCache } from './history-schedule-cache.js'
 import { createLogger } from './logger.js'
 import { register as metricsRegister } from './metrics.js'
 import {
@@ -208,13 +210,19 @@ const downloadScheduleFeed = async (cfg: {
 	gtfsDownloadUrl: string
 }) => {
 	const { feedName, gtfsDownloadUrl } = cfg
-	const { etag, lastModified } = await getScheduleFeedValidators()
+	const { etag, lastModified, binding } = await getScheduleFeedValidators()
+	const cached = binding && historyScheduleCache.latestBinding(binding.digest)
 	const headers: Record<string, string> = {
 		'user-agent':
 			process.env.SCHEDULE_FETCHING_USER_AGENT ?? `${pkg.name} v${pkg.version}`,
 	}
-	if (etag) headers['if-none-match'] = etag
-	if (lastModified) headers['if-modified-since'] = lastModified
+	if (!historyScheduleCache.needsInitialDownload()) {
+		const currentEtag = cached?.sha256 === binding?.sha256 ? cached?.etag : etag
+		const currentModified =
+			cached?.sha256 === binding?.sha256 ? cached?.lastModified : lastModified
+		if (currentEtag) headers['if-none-match'] = currentEtag
+		if (currentModified) headers['if-modified-since'] = currentModified
+	}
 
 	const startedAt = performance.now()
 	const response = await ky(gtfsDownloadUrl, {
@@ -237,6 +245,19 @@ const downloadScheduleFeed = async (cfg: {
 
 	const feedZip = Buffer.from(await response.arrayBuffer())
 	if (feedZip.length === 0) throw new Error('downloaded schedule feed is empty')
+	if (createHash('sha256').update(feedZip).digest('hex') === binding?.sha256) {
+		// Cold startup fills the bounded cache from the ordinary publisher read.
+		// Exact known bytes need neither another import nor a Postgres ZIP write.
+		historyScheduleCache.remember(
+			{
+				...binding,
+				etag: response.headers.get('etag'),
+				lastModified: response.headers.get('last-modified'),
+			},
+			feedZip,
+		)
+		return { changed: false as const }
+	}
 	return {
 		changed: true as const,
 		etag: response.headers.get('etag'),
