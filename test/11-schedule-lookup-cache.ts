@@ -104,7 +104,7 @@ test('does not cache oversized results, disabled caches or failed fills after cl
 		'digest',
 		'key',
 		() =>
-			new Promise((r) => {
+			new Promise<ScheduleStopTime[]>((r) => {
 				resolve = r
 			}),
 	)

@@ -10,10 +10,12 @@ It is used to feed an [OpenTripPlanner (OTP)](https://www.opentripplanner.org) i
 
 [MTA](https://en.wikipedia.org/wiki/Metropolitan_Transportation_Authority)/[NYCT](https://en.wikipedia.org/wiki/New_York_City_Transit_Authority) offers both a set of [GTFS Schedule](https://gtfs.org/schedule/) [feeds](https://new.mta.info/developers) feeds (that express the lines' schedule as planned in advance) and a set of [GTFS Realtime (GTFS-RT)](https://gtfs.org/realtime) feeds (that each contain all deviations from the respective Schedule feed).
 
-However, they deviate from the spec in two significant ways:
+However, they deviate from the spec in four significant ways:
 
 1. The **Realtime feeds do not (re-)use the trip IDs from the Schedule feed** (we use the ["supplemented" Schedule feed](https://new.mta.info/developers)) but only the last part of them (or arbitrary ones in some cases). This means that consumers cannot easily determine _which_ scheduled trains are canceled, delayed, etc. – The _Matching_ section below describes this service's approach to this.
 2. The **Realtime feeds use a [proprietary extension](https://web.archive.org/web/20240220224602/https://api.mta.info/GTFS.pdf)** that considers _all_ trains within a time frame canceled whose status is not _explicitly_ specified otherwise. This means that consumers that do not support this extension will interpret the Realtime feed in a way that is at least very misleading to commuters, not showing these trips as canceled even though effectively they are. – The _Trip replacement periods_ section below describes how this service transforms the MTA-proprietary format into a spec-compliant one.
+3. The **Realtime feeds omit the scheduled stops that a train runs through** instead of marking them `SKIPPED`. Each `TripUpdate` lists the train's entire path, so an omitted stop is one the train doesn't serve, but the spec makes consumers propagate the previous stop's delay into an omitted stop. When a train runs faster than scheduled across such stops, it then appears to reach the next stop before it left the omitted one, and consumers like OpenTripPlanner reject the entire `TripUpdate` (`NEGATIVE_HOP_TIME`). – The _Matching_ section below describes how this service marks these stops.
+4. The **Realtime feeds have a `VehiclePosition` for trips that no train runs yet**. MTA marks these trips with `nyct_trip_descriptor.is_assigned: false` and positions them at their first stop, up to an hour before departure, so consumers show trains that don't exist. – The _Unassigned trips_ section below describes how this service removes them.
 
 This service fetches the GTFS Realtime feed periodically and processes it as described below in detail, so that **consumers (e.g. [OpenTripPlanner](https://opentripplanner.org)) can process the resulting transformed feed as-is**, without MTA-specific customizations.
 
@@ -32,6 +34,10 @@ While the Realtime feed's `trip_id`s do not match with those in the Schedule fee
 
 Or put in another way: **As soon as `(realtime trip_id, route_id, start_date)` uniquely identifies a train/"run" within the Schedule data, we consider this a "match" and assign the Schedule's `trip_id` to the respective realtime entity**. This process, which we call "matching", is repeated for each realtime entity (`TripUpdate`, `VehiclePosition` or `Alert`) whenever the upstream Realtime feed is fetched from MTA (periodically).
 
+MTA's v2 feeds number `stop_sequence` & `current_stop_sequence` along the train's actual path, so a train that runs through scheduled stops has values that don't line up with the Schedule feed's. If matching with them fails, we retry by `stop_id` alone, for `TripUpdate`s & `VehiclePosition`s alike.
+
+Once a `TripUpdate` is matched, every scheduled stop between two of its listed stops that it omits gets a `StopTimeUpdate` with `schedule_relationship: SKIPPED`. Stops before the first or after the last listed one stay unmarked, because the train's path may start or end elsewhere.
+
 This service first imports it into a [PostgreSQL](https://www.postgresql.org) database using [`postgis-gtfs-importer`](https://github.com/mobidata-bw/postgis-gtfs-importer) and [`gtfs-via-postgres`](https://github.com/public-transport/gtfs-via-postgres), and later queries the database while _matching_ the realtime data.
 
 ### 2. Trip replacement periods
@@ -42,6 +48,10 @@ After the _matching_ process (see above), this service also normalizes the Realt
 2. for each train/"run", generating a `TripUpdate` with `trip.schedule_relationship: CANCELED`, except if the train/"run" already has an entity (usually a `TripUpdate`) in the upstream Realtime feed that explicit specifies it's status.
 
 Just like the _matching_, this process – which we call "applying the trip replacement periods" – happens whenever we fetch the upstream Realtime feed.
+
+### 3. Unassigned trips
+
+MTA assigns a train to a trip once the train is at the trip's origin terminal; until then, the trip's `nyct_trip_descriptor.is_assigned` is false. After the trip replacement periods are applied, **this service drops the `VehiclePosition` of each trip that has no train assigned**, because no vehicle is behind it. The trip's `TripUpdate` stays, with its predicted departures.
 
 ### Multiple Realtime feeds per Schedule feed
 
@@ -60,6 +70,12 @@ MTA/NYCT publish a new "version" of each Schedule feed from time to time, with a
 Because we also _cannot_ coordinate when both this service _and its consumers_ switch to the latest _version_, **a period of time occurs during which this service still has the previous/old _version_ while the consumer already has the latest**, or vice versa. Some consumers might also deploy their systems in a [blue-green fashion](https://en.wikipedia.org/wiki/Blue–green_deployment), in which case they would require _matched_ Realtime feeds for >1 Schedule feed _versions_ simultaneously.
 
 However, **a Realtime feed is only ever compatible with _one_ Schedule feed _version_**, because the agency/route/trip IDs need to match. This is why we also **support multiple _versions_ of the Schedule feed simultaneously**, allowing each consumer's instance to request the Realtime feed it can process.
+
+#### Trains of a newer version
+
+MTA republishes the supplemented Schedule feed during the day, for example when it reroutes lines on short notice. A consumer still using an earlier _version_ lacks the trips of such a newer plan, so their trains don't match its _version_, while the trip replacement periods cancel the replaced trips.
+
+So when a train doesn't match a _version_, we match it against the newest imported _version_. If that schedules it, and the consumer's _version_ doesn't have a trip with the same `trip_id`, we publish the train as a [`NEW`](https://gtfs.org/documentation/realtime/reference/#enum-schedulerelationship-1) trip: its `TripUpdate` uses the newest _version_'s `trip_id` & `trip_headsign`, and its journey consists of the listed stops that the newest _version_'s trip serves, each with its realtime time & its `scheduled_time`. Its `VehiclePosition`s refer to the same `trip_id`.
 
 With `sv` being the number of imported Schedule feed _versions_, we end up with `1 * sv * r` Realtime feeds. The latest version is always retained. Versions requested by a consumer are retained for 24 hours after their most recent request, while superseded unused versions are removed.
 

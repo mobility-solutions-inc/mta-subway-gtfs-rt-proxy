@@ -7,9 +7,11 @@ import type {
 	MatchConfig,
 	MatchOptions,
 	RealtimeFeedName,
+	ScheduleSource,
 } from './types.js'
 import { createApplyTripReplacementPeriods } from './apply-trip-replacement-periods.js'
 import { connectToPostgres } from './db.js'
+import { dropUnassignedVehiclePositions } from './drop-unassigned-vehicle-positions.js'
 import { createLogger } from './logger.js'
 import { createMatchAlert } from './match-alert.js'
 import { createMatchTripUpdate } from './match-trip-update.js'
@@ -57,7 +59,7 @@ const _matchingTimeSeconds = new Gauge({
 
 type CreateParseAndProcessFeedConfig = Pick<
 	MatchConfig,
-	'scheduleFeedDigest' | 'scheduleFeedDigestSlice'
+	'newestSchedule' | 'scheduleFeedDigest' | 'scheduleFeedDigestSlice'
 > & {
 	scheduleDatabaseName: string
 }
@@ -69,6 +71,7 @@ const createParseAndProcessFeed = async (
 		scheduleDatabaseName,
 		scheduleFeedDigest,
 		scheduleFeedDigestSlice,
+		newestSchedule,
 		// todo: expect realtimeFeedName, pass through to matching fns
 	} = cfg
 	ok(scheduleDatabaseName, 'scheduleDatabaseName must not be empty')
@@ -90,6 +93,7 @@ const createParseAndProcessFeed = async (
 		db,
 		logger: createLogger('match-trip-update', MATCHING_LOG_LEVEL),
 		metricsRegister,
+		newestSchedule,
 	})
 	const { matchVehiclePosition } = createMatchVehiclePosition({
 		scheduleFeedDigest,
@@ -97,6 +101,7 @@ const createParseAndProcessFeed = async (
 		db,
 		logger: createLogger('match-vehicle-position', MATCHING_LOG_LEVEL),
 		metricsRegister,
+		newestSchedule,
 	})
 	const { matchAlert } = createMatchAlert({
 		scheduleFeedDigest,
@@ -236,6 +241,8 @@ const createParseAndProcessFeed = async (
 		await applyTripReplacementPeriods(feedMessage, {
 			realtimeFeedName,
 		})
+		// After the trip replacement periods, which treat every trip in the feed as running.
+		dropUnassignedVehiclePositions(feedMessage)
 
 		return feedMessage
 	}
@@ -256,7 +263,14 @@ const createParseAndProcessFeed = async (
 		return true
 	}
 
+	const scheduleSource: ScheduleSource = {
+		db,
+		scheduleFeedDigest,
+		scheduleFeedDigestSlice,
+	}
+
 	return {
+		scheduleSource,
 		parseAndProcessFeed,
 		stop,
 		checkIfHealthy,

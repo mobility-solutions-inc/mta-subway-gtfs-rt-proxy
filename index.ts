@@ -9,6 +9,7 @@ import type {
 	HttpRequest,
 	HttpResponse,
 	ScheduleFeedDatabase,
+	ScheduleSource,
 } from './lib/types.js'
 import { createAggregateFeed } from './lib/aggregate-gtfs-rt.js'
 import {
@@ -70,6 +71,7 @@ interface FeedHandler {
 }
 
 interface ScheduleFeedHandlers {
+	scheduleSource: ScheduleSource
 	historyFeed: HistoryReadyFeed | null
 	refreshHistoryBinding: () => Promise<void>
 	checkIfHealthy: () => Promise<boolean>
@@ -156,6 +158,21 @@ const createService = async (opt: CreateServiceOptions = {}) => {
 		ScheduleFeedHandlers
 	>()
 
+	// The newest imported Schedule feed version, or null if it is `scheduleFeedDigest` itself or not being matched yet.
+	const newestScheduleSource = (scheduleFeedDigest: string) => {
+		let newest: ScheduleFeedDatabase | null = null
+		for (const database of currentDatabases) {
+			if (newest === null || database.importedAt > newest.importedAt) {
+				newest = database
+			}
+		}
+		if (newest === null || newest.feedDigest === scheduleFeedDigest) return null
+		return (
+			feedHandlersByScheduleFeedDigest.get(newest.feedDigest)?.scheduleSource ??
+			null
+		)
+	}
+
 	const addScheduleFeedVersion = async (
 		scheduleFeedDigest: string,
 		scheduleDatabaseName: string,
@@ -177,6 +194,7 @@ const createService = async (opt: CreateServiceOptions = {}) => {
 		const archive = await readScheduleFeedArchive(scheduleFeedDigest)
 
 		const {
+			scheduleSource,
 			parseAndProcessFeed: parseAndMatchRealtimeFeed,
 			stop: stopMatchingRealtimeFeed,
 			checkIfHealthy: checkIfMatcherIsHealthy,
@@ -185,6 +203,7 @@ const createService = async (opt: CreateServiceOptions = {}) => {
 			scheduleDatabaseName,
 			scheduleFeedDigest,
 			scheduleFeedDigestSlice,
+			newestSchedule: () => newestScheduleSource(scheduleFeedDigest),
 		})
 		const aggregateFeed = createAggregateFeed({
 			aggregateFeedName: scheduleFeedName,
@@ -369,6 +388,7 @@ const createService = async (opt: CreateServiceOptions = {}) => {
 					}
 				: null
 		const handlers: ScheduleFeedHandlers = {
+			scheduleSource,
 			historyFeed: historyFeedFor(archive),
 			refreshHistoryBinding: async () => {
 				handlers.historyFeed = historyFeedFor(
