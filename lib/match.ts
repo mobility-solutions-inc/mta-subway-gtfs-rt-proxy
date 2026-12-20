@@ -11,6 +11,7 @@ import type {
 } from './types.js'
 import { createApplyTripReplacementPeriods } from './apply-trip-replacement-periods.js'
 import { connectToPostgres } from './db.js'
+import { dropUnassignedVehiclePositions } from './drop-unassigned-vehicle-positions.js'
 import { createLogger } from './logger.js'
 import { createMatchAlert } from './match-alert.js'
 import { createMatchTripUpdate } from './match-trip-update.js'
@@ -240,6 +241,8 @@ const createParseAndProcessFeed = async (
 		await applyTripReplacementPeriods(feedMessage, {
 			realtimeFeedName,
 		})
+		// After the trip replacement periods, which treat every trip in the feed as running.
+		dropUnassignedVehiclePositions(feedMessage)
 
 		return feedMessage
 	}

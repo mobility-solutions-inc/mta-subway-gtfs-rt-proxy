@@ -10,11 +10,12 @@ It is used to feed an [OpenTripPlanner (OTP)](https://www.opentripplanner.org) i
 
 [MTA](https://en.wikipedia.org/wiki/Metropolitan_Transportation_Authority)/[NYCT](https://en.wikipedia.org/wiki/New_York_City_Transit_Authority) offers both a set of [GTFS Schedule](https://gtfs.org/schedule/) [feeds](https://new.mta.info/developers) feeds (that express the lines' schedule as planned in advance) and a set of [GTFS Realtime (GTFS-RT)](https://gtfs.org/realtime) feeds (that each contain all deviations from the respective Schedule feed).
 
-However, they deviate from the spec in three significant ways:
+However, they deviate from the spec in four significant ways:
 
 1. The **Realtime feeds do not (re-)use the trip IDs from the Schedule feed** (we use the ["supplemented" Schedule feed](https://new.mta.info/developers)) but only the last part of them (or arbitrary ones in some cases). This means that consumers cannot easily determine _which_ scheduled trains are canceled, delayed, etc. – The _Matching_ section below describes this service's approach to this.
 2. The **Realtime feeds use a [proprietary extension](https://web.archive.org/web/20240220224602/https://api.mta.info/GTFS.pdf)** that considers _all_ trains within a time frame canceled whose status is not _explicitly_ specified otherwise. This means that consumers that do not support this extension will interpret the Realtime feed in a way that is at least very misleading to commuters, not showing these trips as canceled even though effectively they are. – The _Trip replacement periods_ section below describes how this service transforms the MTA-proprietary format into a spec-compliant one.
 3. The **Realtime feeds omit the scheduled stops that a train runs through** instead of marking them `SKIPPED`. Each `TripUpdate` lists the train's entire path, so an omitted stop is one the train doesn't serve, but the spec makes consumers propagate the previous stop's delay into an omitted stop. When a train runs faster than scheduled across such stops, it then appears to reach the next stop before it left the omitted one, and consumers like OpenTripPlanner reject the entire `TripUpdate` (`NEGATIVE_HOP_TIME`). – The _Matching_ section below describes how this service marks these stops.
+4. The **Realtime feeds have a `VehiclePosition` for trips that no train runs yet**. MTA marks these trips with `nyct_trip_descriptor.is_assigned: false` and positions them at their first stop, often half an hour before departure, so consumers show trains that don't exist. – The _Unassigned trips_ section below describes how this service removes them.
 
 This service fetches the GTFS Realtime feed periodically and processes it as described below in detail, so that **consumers (e.g. [OpenTripPlanner](https://opentripplanner.org)) can process the resulting transformed feed as-is**, without MTA-specific customizations.
 
@@ -47,6 +48,10 @@ After the _matching_ process (see above), this service also normalizes the Realt
 2. for each train/"run", generating a `TripUpdate` with `trip.schedule_relationship: CANCELED`, except if the train/"run" already has an entity (usually a `TripUpdate`) in the upstream Realtime feed that explicit specifies it's status.
 
 Just like the _matching_, this process – which we call "applying the trip replacement periods" – happens whenever we fetch the upstream Realtime feed.
+
+### 3. Unassigned trips
+
+MTA assigns a train to a trip once the train is at the trip's origin terminal; until then, the trip's `nyct_trip_descriptor.is_assigned` is false. After the trip replacement periods are applied, **this service drops the `VehiclePosition` of each trip that has no train assigned**, because no vehicle is behind it. The trip's `TripUpdate` stays, with its predicted departures.
 
 ### Multiple Realtime feeds per Schedule feed
 
