@@ -60,10 +60,13 @@ jobs:
             wget
       - name: install qsv
         # see also https://api.github.com/repos/jqnatividad/qsv/releases
+        # Unauthenticated API calls share the runner IP's rate limit and fail with 403, so send the job token.
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -eu -o pipefail
           ua='mta-gtfs-rt-consolidation-service CI'
-          assets="$(curl 'https://api.github.com/repos/jqnatividad/qsv/releases/latest' -H "User-Agent: $ua" -fsSL | jq -rc '.assets')"
+          assets="$(curl 'https://api.github.com/repos/jqnatividad/qsv/releases/latest' -H "User-Agent: $ua" -H "Authorization: Bearer $GH_TOKEN" -fsSL | jq -rc '.assets')"
           set -x
           zip_url="$(echo "$assets" | jq -rc '.[] | [.name, .browser_download_url]' | grep -i '\blinux-musl\b' | grep "$(uname -m)" | head -n 1 | jq -rc '.[1]')"
           wget -nv -U "$ua" -O /tmp/qsv.zip "$zip_url"
