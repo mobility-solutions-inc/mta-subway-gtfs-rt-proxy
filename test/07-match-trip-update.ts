@@ -12,6 +12,7 @@ import type {
 import { createLogger } from '../lib/logger.js'
 import { createMatchTripUpdate } from '../lib/match-trip-update.js'
 import { createMatchVehiclePosition } from '../lib/match-vehicle-position.js'
+import gtfsRtBindings from '../lib/mta-gtfs-realtime.pb.js'
 
 const queryForStops = async (
 	t: TestContext,
@@ -302,4 +303,298 @@ test('TripUpdate matching does not prefix-match a trip_id with a path', async (t
 	)
 	strictEqual(tripUpdate.trip.trip_id, '078800_L..S01')
 	strictEqual(queries.filter((q) => q.name?.includes('by_prefix')).length, 0)
+})
+
+const { ScheduleRelationship: TripScheduleRelationship } =
+	gtfsRtBindings.transit_realtime.TripDescriptor
+const { ScheduleRelationship: StopTimeUpdateScheduleRelationship } =
+	gtfsRtBindings.transit_realtime.TripUpdate.StopTimeUpdate
+
+// A schedule database whose rows depend on the query, without opening a connection.
+const mockScheduleDb = (
+	t: TestContext,
+	respond: (query: QueryConfig) => unknown[],
+) => {
+	const db = new Pool()
+	t.after(() => db.end())
+	t.mock.method(db, 'query', (query: QueryConfig) =>
+		Promise.resolve({ rows: respond(query) }),
+	)
+	return db
+}
+
+const epoch = (iso: string) => Math.round(Date.parse(iso) / 1000)
+
+// The southbound D runs through Fort Hamilton Pkwy, 50 St & 55 St, which MTA's Realtime feed omits from the train's path.
+const D_SCHEDULE_TRIP_ID = 'BFA26GEN-D044-Sunday-00_062850_D..S07R'
+const D_SCHEDULE_STOP_TIMES = [
+	['R36S', '11:32:00'],
+	['B12S', '11:36:00'],
+	['B13S', '11:40:00'],
+	['B14S', '11:41:30'],
+	['B15S', '11:43:30'],
+	['B16S', '11:45:00'],
+	['B17S', '11:47:00'],
+].map(([stop_id, time], i) => ({
+	date: '2026-12-20',
+	trip_id: D_SCHEDULE_TRIP_ID,
+	stop_id,
+	stop_sequence: 23 + i,
+	t_arrival: `2026-12-20T${time}-05:00`,
+	t_departure: `2026-12-20T${time}-05:00`,
+}))
+
+test('TripUpdate matching marks scheduled stops omitted from the path as SKIPPED', async (t) => {
+	const db = mockScheduleDb(t, (query) =>
+		query.name?.includes('by_suffix') ? D_SCHEDULE_STOP_TIMES : [],
+	)
+	const { matchTripUpdate } = createMatchTripUpdate({
+		db,
+		logger: createLogger('test-match-trip-update', 'silent'),
+		scheduleFeedDigest: 'skipped-test',
+		scheduleFeedDigestSlice: 'skipped-test',
+	})
+	const tripUpdate: TripUpdate = {
+		trip: {
+			trip_id: '062850_D..S07R',
+			start_date: '20261220',
+			route_id: 'D',
+		},
+		// MTA numbers the stops along the train's path, which leaves out B13S–B15S.
+		stop_time_update: [
+			{
+				stop_id: 'B12S',
+				stop_sequence: 23,
+				arrival: { time: epoch('2026-12-20T11:36:05-05:00') },
+			},
+			{
+				stop_id: 'B16S',
+				stop_sequence: 24,
+				arrival: { time: epoch('2026-12-20T11:41:12-05:00') },
+			},
+		],
+	}
+	await matchTripUpdate(tripUpdate)
+
+	strictEqual(tripUpdate.trip.trip_id, D_SCHEDULE_TRIP_ID)
+	deepStrictEqual(
+		tripUpdate.stop_time_update?.map(
+			({ stop_id, stop_sequence, schedule_relationship }) => [
+				stop_id,
+				stop_sequence,
+				schedule_relationship,
+			],
+		),
+		[
+			['B12S', 24, StopTimeUpdateScheduleRelationship.SCHEDULED],
+			['B13S', 25, StopTimeUpdateScheduleRelationship.SKIPPED],
+			['B14S', 26, StopTimeUpdateScheduleRelationship.SKIPPED],
+			['B15S', 27, StopTimeUpdateScheduleRelationship.SKIPPED],
+			['B16S', 28, StopTimeUpdateScheduleRelationship.SCHEDULED],
+		],
+		'only stops between two listed ones are SKIPPED, not R36S before or B17S after',
+	)
+	const [b12s, b13s, , , b16s] = tripUpdate.stop_time_update ?? []
+	strictEqual(b12s.arrival?.delay, 5)
+	strictEqual(b16s.arrival?.delay, -228)
+	strictEqual(b13s.arrival, undefined)
+	// Matched SCHEDULED trips keep relying on the consumer's own Schedule times.
+	strictEqual(b16s.arrival?.scheduled_time, undefined)
+})
+
+test('VehiclePosition matching falls back to stop_id when current_stop_sequence does not match the schedule', async (t) => {
+	const db = mockScheduleDb(t, (query) => {
+		if (query.name?.endsWith('_stop_seq')) return []
+		if (query.name?.includes('by_prefix_candidates')) {
+			return [{ date: '2026-12-20', trip_id: D_SCHEDULE_TRIP_ID }]
+		}
+		if (query.values?.[3] === D_SCHEDULE_TRIP_ID) {
+			return [
+				{ trip_id: D_SCHEDULE_TRIP_ID, stop_id: 'B16S', stop_sequence: 28 },
+			]
+		}
+		return []
+	})
+	const { matchVehiclePosition } = createMatchVehiclePosition({
+		db,
+		logger: createLogger('test-match-vehicle-position', 'silent'),
+		scheduleFeedDigest: 'vp-sequence-test',
+		scheduleFeedDigestSlice: 'vp-sequence-test',
+	})
+	const vehiclePosition: VehiclePosition = {
+		trip: {
+			trip_id: '062850_D..S',
+			start_date: '20261220',
+			start_time: '10:28:30',
+			route_id: 'D',
+		},
+		stop_id: 'B16S',
+		// along the train's path, which skips 3 scheduled stops
+		current_stop_sequence: 24,
+	}
+	await matchVehiclePosition(vehiclePosition)
+	strictEqual(vehiclePosition.trip.trip_id, D_SCHEDULE_TRIP_ID)
+	strictEqual(
+		vehiclePosition.trip.schedule_relationship,
+		TripScheduleRelationship.SCHEDULED,
+	)
+	strictEqual(vehiclePosition.trip.start_time, undefined)
+})
+
+// A rerouted 2 train that only a Schedule feed version published later in the day has.
+const NEWER_TRIP_ID = 'L0S2-2-3049-S21_055550_2..N01X128'
+const NEWER_STOP_TIMES = [
+	['247N', '09:14:00'],
+	['246N', '09:16:00'],
+	['204N', '09:30:00'],
+].map(([stop_id, time], i) => ({
+	date: '2026-12-20',
+	trip_id: NEWER_TRIP_ID,
+	stop_id,
+	stop_sequence: 1 + i,
+	t_arrival: `2026-12-20T${time}-05:00`,
+	t_departure: `2026-12-20T${time}-05:00`,
+}))
+
+const newTripMatchers = (
+	t: TestContext,
+	{ ownHasTrip = false }: { ownHasTrip?: boolean } = {},
+) => {
+	const own = mockScheduleDb(t, (query) =>
+		ownHasTrip && query.name === 'v2_schedule_trip'
+			? [{ trip_id: NEWER_TRIP_ID, trip_headsign: 'elsewhere' }]
+			: [],
+	)
+	const newest = mockScheduleDb(t, (query) => {
+		if (query.name === 'v2_schedule_trip') {
+			return query.values?.[0] === NEWER_TRIP_ID
+				? [{ trip_id: NEWER_TRIP_ID, trip_headsign: 'Wakefield-241 St' }]
+				: []
+		}
+		if (!query.name?.includes('by_suffix')) return []
+		// a single stop_time when matching a VehiclePosition
+		return query.name.startsWith('v2_st_')
+			? NEWER_STOP_TIMES.filter(({ stop_id }) => stop_id === query.values?.[1])
+			: NEWER_STOP_TIMES
+	})
+	const cfg = {
+		db: own,
+		logger: createLogger('test-new-trip', 'silent'),
+		scheduleFeedDigest: 'older',
+		scheduleFeedDigestSlice: 'o',
+		newestSchedule: () => ({
+			db: newest,
+			scheduleFeedDigest: 'newest',
+			scheduleFeedDigestSlice: 'n',
+		}),
+	}
+	return {
+		...createMatchTripUpdate(cfg),
+		...createMatchVehiclePosition(cfg),
+	}
+}
+
+const rerouted2TripUpdate = (): TripUpdate => ({
+	trip: {
+		trip_id: '055550_2..N01X128',
+		start_date: '20261220',
+		start_time: '09:14:33',
+		route_id: '2',
+	},
+	stop_time_update: [
+		{
+			stop_id: '247N',
+			stop_sequence: 1,
+			departure: { time: epoch('2026-12-20T09:14:33-05:00') },
+		},
+		// not in the newer schedule trip either
+		{
+			stop_id: '999N',
+			stop_sequence: 2,
+			arrival: { time: epoch('2026-12-20T09:15:00-05:00') },
+		},
+		{
+			stop_id: '246N',
+			stop_sequence: 3,
+			arrival: { time: epoch('2026-12-20T09:16:40-05:00') },
+		},
+		// without any time
+		{ stop_id: '204N', stop_sequence: 4 },
+	],
+})
+
+test('TripUpdate matching publishes a train only the newest schedule has as a NEW trip', async (t) => {
+	const { matchTripUpdate } = newTripMatchers(t)
+	const tripUpdate = rerouted2TripUpdate()
+	await matchTripUpdate(tripUpdate, {
+		now: epoch('2026-12-20T09:15:00-05:00') * 1000,
+	})
+
+	strictEqual(tripUpdate.trip.trip_id, NEWER_TRIP_ID)
+	strictEqual(
+		tripUpdate.trip.schedule_relationship,
+		TripScheduleRelationship.NEW,
+	)
+	strictEqual(tripUpdate.trip.start_time, undefined)
+	strictEqual(tripUpdate.trip_properties?.trip_headsign, 'Wakefield-241 St')
+	// Its journey consists of the timed stops of the newer schedule trip, which carry their scheduled times.
+	deepStrictEqual(
+		tripUpdate.stop_time_update?.map(
+			({ stop_id, stop_sequence, arrival, departure }) => [
+				stop_id,
+				stop_sequence,
+				(arrival ?? departure)?.scheduled_time,
+				(arrival ?? departure)?.delay,
+			],
+		),
+		[
+			['247N', 1, epoch('2026-12-20T09:14:00-05:00'), 33],
+			['246N', 2, epoch('2026-12-20T09:16:00-05:00'), 40],
+		],
+	)
+	strictEqual(tripUpdate.delay, 40)
+
+	// The scheduled times survive encoding, unlike a BigInt int64, which protobufjs encodes as 0.
+	const { TripUpdate: TripUpdateMessage } = gtfsRtBindings.transit_realtime
+	const decoded = TripUpdateMessage.toObject(
+		TripUpdateMessage.decode(
+			TripUpdateMessage.encode(
+				tripUpdate as Parameters<typeof TripUpdateMessage.encode>[0],
+			).finish(),
+		),
+		{ longs: Number },
+	) as TripUpdate
+	strictEqual(
+		decoded.stop_time_update?.[0].departure?.scheduled_time,
+		epoch('2026-12-20T09:14:00-05:00'),
+	)
+})
+
+test('TripUpdate matching does not publish a NEW trip whose trip_id the own schedule has', async (t) => {
+	const { matchTripUpdate } = newTripMatchers(t, { ownHasTrip: true })
+	const tripUpdate = rerouted2TripUpdate()
+	const original = structuredClone(tripUpdate)
+	strictEqual(await matchTripUpdate(tripUpdate), null)
+	deepStrictEqual(tripUpdate, original)
+})
+
+test('VehiclePosition matching refers to the NEW trip of a train only the newest schedule has', async (t) => {
+	const { matchVehiclePosition } = newTripMatchers(t)
+	const vehiclePosition: VehiclePosition = {
+		trip: {
+			trip_id: '055550_2..N01X128',
+			start_date: '20261220',
+			start_time: '09:14:33',
+			route_id: '2',
+		},
+		stop_id: '246N',
+		current_stop_sequence: 3,
+	}
+	await matchVehiclePosition(vehiclePosition)
+	strictEqual(vehiclePosition.trip.trip_id, NEWER_TRIP_ID)
+	strictEqual(
+		vehiclePosition.trip.schedule_relationship,
+		TripScheduleRelationship.NEW,
+	)
+	strictEqual(vehiclePosition.trip.start_time, undefined)
 })

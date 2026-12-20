@@ -55,9 +55,10 @@ export type TimeRange = Omit<transit_realtime.ITimeRange, 'end' | 'start'> & {
 
 export type StopTimeEvent = Omit<
 	transit_realtime.TripUpdate.IStopTimeEvent,
-	'time'
+	'scheduled_time' | 'time'
 > & {
 	delay?: number | null
+	scheduled_time?: ProtobufLong | null
 	time?: ProtobufLong | null
 }
 
@@ -129,12 +130,23 @@ export interface MatchOptions {
 	realtimeFeedName?: RealtimeFeedName
 }
 
-export interface MatchConfig {
+// One imported version of the Schedule feed.
+export interface ScheduleSource {
 	db: Db
-	logger: Logger
-	metricsRegister?: Registry
 	scheduleFeedDigest: string
 	scheduleFeedDigestSlice: string
+}
+
+export interface MatchConfig extends ScheduleSource {
+	logger: Logger
+	metricsRegister?: Registry
+	// The newest imported Schedule feed version, or null if it is this matcher's own. Trains that only it schedules are published as NEW trips.
+	newestSchedule?: () => ScheduleSource | null
+}
+
+export interface ScheduleTrip {
+	trip_headsign: string | null
+	trip_id: string
 }
 
 export interface ScheduleStopTime {

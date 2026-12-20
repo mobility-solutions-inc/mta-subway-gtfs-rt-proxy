@@ -1,6 +1,5 @@
 import { Counter, Gauge } from 'prom-client'
 
-import type { ScheduleStopTime } from './types.js'
 import { register } from './metrics.js'
 
 const cacheRequests = new Counter({
@@ -22,7 +21,7 @@ const cacheRows = new Gauge({
 
 interface Entry {
 	owner: object
-	rows: ScheduleStopTime[]
+	rows: unknown[]
 }
 
 // Schedule databases are immutable after import. Cache only these read-only
@@ -32,7 +31,7 @@ class ScheduleLookupCache {
 	private owners = new WeakMap<object, number>()
 	private nextOwner = 0
 	private entries = new Map<string, Entry>()
-	private pending = new Map<string, Promise<ScheduleStopTime[]>>()
+	private pending = new Map<string, Promise<unknown[]>>()
 	private rows = 0
 
 	constructor(
@@ -46,12 +45,12 @@ class ScheduleLookupCache {
 		}
 	}
 
-	async load(
+	async load<Row>(
 		owner: object,
 		digest: string,
 		queryKey: string,
-		load: () => Promise<ScheduleStopTime[]>,
-	): Promise<ScheduleStopTime[]> {
+		load: () => Promise<Row[]>,
+	): Promise<Row[]> {
 		if (!this.maxEntries || !this.maxRows) return load()
 		let ownerId = this.owners.get(owner)
 		if (ownerId === undefined) {
@@ -65,12 +64,12 @@ class ScheduleLookupCache {
 			this.entries.delete(key)
 			this.entries.set(key, cached)
 			cacheRequests.inc({ result: 'hit' })
-			return structuredClone(cached.rows)
+			return structuredClone(cached.rows) as Row[]
 		}
 		const pending = this.pending.get(key)
 		if (pending) {
 			cacheRequests.inc({ result: 'coalesced' })
-			return structuredClone(await pending)
+			return structuredClone(await pending) as Row[]
 		}
 		cacheRequests.inc({ result: 'miss' })
 		// Bound both resident entries and in-flight coalescing metadata. Requests
