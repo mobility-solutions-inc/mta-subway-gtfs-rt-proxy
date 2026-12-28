@@ -54,7 +54,7 @@ const feed = (
 	entity,
 })
 
-test('history requires every original source clock, even when the aggregate keeps updating', () => {
+test('history leaves out only the sources whose own clock stopped, even when the aggregate keeps updating', () => {
 	let now = 1_700_000_000_000
 	const aggregate = createAggregateFeed({
 		aggregateFeedName: 'history-clock-test',
@@ -62,18 +62,55 @@ test('history requires every original source clock, even when the aggregate keep
 		scheduleFeedDigestSlice: 'h',
 		now: () => now,
 	})
-	aggregate.setSourceFeed('a', feed([], now / 1000, 'A'))
-	strictEqual(aggregate.hasFreshSources(), false)
-	aggregate.setSourceFeed('b', feed([], now / 1000, 'B'))
-	strictEqual(aggregate.hasFreshSources(), true)
+	aggregate.setSourceFeed('a', feed([tripEntity('one', 'A')], now / 1000, 'A'))
+	const complete = aggregate.setSourceFeed(
+		'b',
+		feed([tripEntity('two', 'B'), vehicleEntity('two', 'B')], now / 1000, 'B'),
+	)
+	ok(complete)
+	deepStrictEqual(aggregate.staleHistorySources(complete), [])
+
+	// Source b still answers, with the feed it had two minutes ago.
 	now += 121_000
-	const result = aggregate.setSourceFeed('a', feed([], now / 1000, 'A'))
-	ok(result)
-	strictEqual(Number(result.header.timestamp), now / 1000)
+	aggregate.setSourceFeed('a', feed([tripEntity('one', 'A')], now / 1000, 'A'))
+	const frozen = aggregate.setSourceFeed(
+		'b',
+		feed(
+			[tripEntity('two', 'B'), vehicleEntity('two', 'B')],
+			now / 1000 - 121,
+			'B',
+		),
+	)
+	ok(frozen)
+	strictEqual(Number(frozen.header.timestamp), now / 1000)
 	strictEqual(aggregate.isReady(), true)
-	strictEqual(aggregate.hasFreshSources(), false)
-	aggregate.setSourceFeed('b', feed([], now / 1000, 'B'))
-	strictEqual(aggregate.hasFreshSources(), true)
+	strictEqual(frozen.entity.length, 3)
+	const stale = aggregate.staleHistorySources(frozen)
+	deepStrictEqual(stale, ['b'])
+	const partial = aggregate.withoutSources(frozen, stale)
+	strictEqual(partial.header.timestamp, frozen.header.timestamp)
+	deepStrictEqual(
+		partial.entity.map(({ id }) => id),
+		['a:one'],
+	)
+	deepStrictEqual(
+		partial.header['.nyct_feed_header']?.trip_replacement_period?.map(
+			({ route_id }) => route_id,
+		),
+		['A'],
+	)
+
+	// With every source frozen, there is nothing to read.
+	now += 121_000
+	strictEqual(aggregate.staleHistorySources(frozen), null)
+
+	aggregate.setSourceFeed('a', feed([tripEntity('one', 'A')], now / 1000, 'A'))
+	const recovered = aggregate.setSourceFeed(
+		'b',
+		feed([tripEntity('two', 'B')], now / 1000, 'B'),
+	)
+	ok(recovered)
+	deepStrictEqual(aggregate.staleHistorySources(recovered), [])
 })
 
 test('history freshness belongs to the published buffer and aggregation failures close the gate', async () => {
@@ -88,13 +125,18 @@ test('history freshness belongs to the published buffer and aggregation failures
 		scheduleFeedDigest: '12345678',
 		scheduleFeedDigestSlice: 'i',
 	})
+	const staleSources = () => {
+		const published = served.getPublishedMessage()
+		return published && aggregate.staleHistorySources(published)
+	}
+	strictEqual(staleSources(), null)
 	aggregate.setSourceFeed('a', feed([tripEntity('one', 'A')], now / 1000, 'A'))
 	const initial = aggregate.setSourceFeed(
 		'b',
 		feed([tripEntity('two', 'B')], now / 1000, 'B'),
 	)!
 	served.setFeed(initial)
-	strictEqual(served.isReady(aggregate.isHistoryReady), true)
+	deepStrictEqual(staleSources(), [])
 	now += 121_000
 	aggregate.setSourceFeed('a', feed([tripEntity('one', 'A')], now / 1000, 'A'))
 	const replacement = aggregate.setSourceFeed(
@@ -102,10 +144,10 @@ test('history freshness belongs to the published buffer and aggregation failures
 		feed([tripEntity('two', 'B')], now / 1000, 'B'),
 	)!
 	const pending = served.setFeedCooperatively(replacement)
-	strictEqual(aggregate.hasFreshSources(), true)
-	strictEqual(served.isReady(aggregate.isHistoryReady), false)
+	deepStrictEqual(aggregate.staleHistorySources(replacement), [])
+	strictEqual(staleSources(), null)
 	await pending
-	strictEqual(served.isReady(aggregate.isHistoryReady), true)
+	deepStrictEqual(staleSources(), [])
 	throws(
 		() =>
 			aggregate.setSourceFeed(
@@ -114,8 +156,7 @@ test('history freshness belongs to the published buffer and aggregation failures
 			),
 		DuplicateAggregateEntityError,
 	)
-	strictEqual(aggregate.hasFreshSources(), true)
-	strictEqual(served.isReady(aggregate.isHistoryReady), false)
+	strictEqual(staleSources(), null)
 })
 
 test('subway configuration uses the combined numeric source for 7 service', () => {

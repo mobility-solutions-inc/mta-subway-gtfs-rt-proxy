@@ -107,6 +107,12 @@ pnpm run build
 - `GET /feeds/:feed/trip-updates?schedule-feed-digest=:digest` and
   `GET /feeds/:feed/vehicle-positions?schedule-feed-digest=:digest` serve the
   entity-specific feeds used by OpenTripPlanner.
+- `GET /history/nyct_subway/trip-updates`,
+  `GET /history/nyct_subway/vehicle-positions` and
+  `GET /history/nyct_subway/schedule.zip` serve the newest matched schedule
+  version to the history collector, without renewing its retention lease. The
+  `x-ontra-schedule-digest` and `x-ontra-schedule-sha256` headers name that
+  version.
 - `GET /health` and `GET /ready` expose health and startup readiness.
 - `GET /live` fails once processing a realtime feed update has stalled (see
   `$REALTIME_PROCESSING_STALL_AFTER`), so that the process gets restarted.
@@ -127,6 +133,13 @@ replaces only that source's contribution. The per-group endpoints, such as
 `/feeds/nyct_subway_ace/trip-updates`, remain available for diagnostics, but
 configuring them as separate full-dataset updaters for one OTP feed ID causes
 the updaters to replace one another.
+
+The aggregate keeps the last trains of a source that stopped updating, under a
+current timestamp. The history endpoints must not record those as new
+observations, so they leave out every source whose own timestamp is more than
+two minutes old and name it in `x-ontra-stale-feeds`, for example
+`nyct_subway_l`. The other sources are still served. When every source is that
+old, they respond with `503`.
 
 > [!IMPORTANT]
 > By accessing the MTA feeds, you agree to [their terms and conditions](https://new.mta.info/developers/terms-and-conditions).

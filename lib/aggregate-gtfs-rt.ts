@@ -58,6 +58,21 @@ interface AggregateFeedConfig {
 	scheduleFeedDigestSlice: string
 }
 
+// How far a source's own clock may be from now for history to read that source.
+const HISTORY_MAX_SOURCE_AGE_SECONDS = 120
+const HISTORY_MAX_CLOCK_SKEW_SECONDS = 30
+
+const isFresh = (feed: FeedMessage | undefined, now: number): boolean => {
+	const timestamp = Number(feed?.header.timestamp)
+	const age = now / 1000 - timestamp
+	return (
+		Number.isFinite(timestamp) &&
+		timestamp > 0 &&
+		age >= -HISTORY_MAX_CLOCK_SKEW_SECONDS &&
+		age <= HISTORY_MAX_SOURCE_AGE_SECONDS
+	)
+}
+
 const tripKey = (entity: FeedEntity): string | null => {
 	const trip = entity.trip_update?.trip
 	if (!trip?.trip_id) return null
@@ -75,7 +90,7 @@ const vehicleKey = (entity: FeedEntity): string | null => {
 
 const assertNoSemanticDuplicates = (
 	aggregateFeedName: string,
-	feedsBySourceName: Map<string, FeedMessage>,
+	feedsBySourceName: ReadonlyMap<string, FeedMessage>,
 ) => {
 	for (const [entityType, getKey] of [
 		['trip-update', tripKey],
@@ -112,7 +127,7 @@ const entityType = (entity: FeedEntity) => {
 const mergeFeeds = (
 	aggregateFeedName: string,
 	expectedSourceNames: string[],
-	feedsBySourceName: Map<string, FeedMessage>,
+	feedsBySourceName: ReadonlyMap<string, FeedMessage>,
 	now: number,
 ): FeedMessage => {
 	assertNoSemanticDuplicates(aggregateFeedName, feedsBySourceName)
@@ -178,7 +193,10 @@ const createAggregateFeed = (cfg: AggregateFeedConfig) => {
 	)
 
 	const feedsBySourceName = new Map<string, FeedMessage>()
-	const sourceClocksByAggregate = new WeakMap<FeedMessage, number[]>()
+	const sourcesByAggregate = new WeakMap<
+		FeedMessage,
+		ReadonlyMap<string, FeedMessage>
+	>()
 	let ready = false
 	const metricLabels = {
 		feed_name: aggregateFeedName,
@@ -231,12 +249,7 @@ const createAggregateFeed = (cfg: AggregateFeedConfig) => {
 				now(),
 			)
 			ready = true
-			sourceClocksByAggregate.set(
-				aggregate,
-				expectedSourceNames.map((name) =>
-					Number(feedsBySourceName.get(name)?.header.timestamp),
-				),
-			)
+			sourcesByAggregate.set(aggregate, new Map(feedsBySourceName))
 			aggregateFeedReady.set(metricLabels, 1)
 			return aggregate
 		} catch (error: unknown) {
@@ -247,32 +260,34 @@ const createAggregateFeed = (cfg: AggregateFeedConfig) => {
 	}
 
 	return {
+		// The sources whose feeds stopped updating, so history must not read them.
+		// Null when history can read nothing: no aggregate, or no fresh source.
 		// Check the clocks captured with the published message, not mutable pending
 		// sources. Cooperative encoding may still be replacing an older buffer.
-		isHistoryReady: (published: FeedMessage) =>
-			ready &&
-			(sourceClocksByAggregate.get(published)?.every((timestamp) => {
-				const age = now() / 1000 - timestamp
-				return (
-					Number.isFinite(timestamp) &&
-					timestamp > 0 &&
-					age >= -30 &&
-					age <= 120
-				)
-			}) ??
-				false),
-		// A fresh aggregate clock cannot prove that every source group is fresh.
-		hasFreshSources: () =>
-			expectedSourceNames.every((name) => {
-				const timestamp = Number(feedsBySourceName.get(name)?.header.timestamp)
-				const age = now() / 1000 - timestamp
-				return (
-					Number.isFinite(timestamp) &&
-					timestamp > 0 &&
-					age >= -30 &&
-					age <= 120
-				)
-			}),
+		staleHistorySources: (published: FeedMessage): string[] | null => {
+			const sources = sourcesByAggregate.get(published)
+			if (!ready || !sources) return null
+			const stale = expectedSourceNames.filter(
+				(name) => !isFresh(sources.get(name), now()),
+			)
+			return stale.length < expectedSourceNames.length ? stale : null
+		},
+		// The published message as if these sources had reported nothing. It keeps
+		// the published clock, and drops their trip replacement periods as well: a
+		// period without its trips would read as if every train had been canceled.
+		withoutSources: (
+			published: FeedMessage,
+			sourceNames: readonly string[],
+		): FeedMessage => {
+			const sources = sourcesByAggregate.get(published)
+			ok(sources, 'message was not published by this aggregate')
+			return mergeFeeds(
+				aggregateFeedName,
+				expectedSourceNames.filter((name) => !sourceNames.includes(name)),
+				sources,
+				Number(published.header.timestamp) * 1000,
+			)
+		},
 		getMissingSourceNames: () =>
 			expectedSourceNames.filter((name) => !feedsBySourceName.has(name)),
 		isReady: () => ready,
