@@ -465,6 +465,10 @@ const createMatchTripUpdate = (cfg: MatchConfig) => {
 			delete tripUpdate.trip.start_time
 			tripUpdate.trip.schedule_relationship = TripScheduleRelationship.NEW
 			const trip = await queryScheduleTrip(newest, tripId)
+			// A NEW trip is not in the consumer's Schedule feed, so its direction must come along.
+			if (trip?.direction_id === 0 || trip?.direction_id === 1) {
+				tripUpdate.trip.direction_id = trip.direction_id
+			}
 			if (trip?.trip_headsign) {
 				tripUpdate.trip_properties = {
 					...tripUpdate.trip_properties,
@@ -487,8 +491,6 @@ const createMatchTripUpdate = (cfg: MatchConfig) => {
 		}
 
 		// NYCT subway feed frequently "forgets" past StopTimeUpdates
-
-		// todo: add trip.direction_id?
 
 		// fill VehicleDescriptor.id using nyctTripDescriptor.train_id
 		if (!tripUpdate.vehicle?.id && nyctTripDescriptor?.train_id) {

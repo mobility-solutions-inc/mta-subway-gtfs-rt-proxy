@@ -468,7 +468,13 @@ const newTripMatchers = (
 	const newest = mockScheduleDb(t, (query) => {
 		if (query.name === 'v2_schedule_trip') {
 			return query.values?.[0] === NEWER_TRIP_ID
-				? [{ trip_id: NEWER_TRIP_ID, trip_headsign: 'Wakefield-241 St' }]
+				? [
+						{
+							trip_id: NEWER_TRIP_ID,
+							trip_headsign: 'Wakefield-241 St',
+							direction_id: 0,
+						},
+					]
 				: []
 		}
 		if (!query.name?.includes('by_suffix')) return []
@@ -537,6 +543,8 @@ test('TripUpdate matching publishes a train only the newest schedule has as a NE
 	)
 	strictEqual(tripUpdate.trip.start_time, undefined)
 	strictEqual(tripUpdate.trip_properties?.trip_headsign, 'Wakefield-241 St')
+	// The consumer's Schedule feed lacks the trip, so the NEW trip carries its direction.
+	strictEqual(tripUpdate.trip.direction_id, 0)
 	// Its journey consists of the timed stops of the newer schedule trip, which carry their scheduled times.
 	deepStrictEqual(
 		tripUpdate.stop_time_update?.map(
