@@ -145,6 +145,7 @@ export interface MatchConfig extends ScheduleSource {
 }
 
 export interface ScheduleTrip {
+	direction_id: number | null
 	trip_headsign: string | null
 	trip_id: string
 }

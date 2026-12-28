@@ -5,7 +5,7 @@ const QUERY = {
 	// allow `pg` to create a prepared statement
 	name: 'v2_schedule_trip',
 	text: `\
-SELECT trip_id, trip_headsign
+SELECT trip_id, trip_headsign, direction_id
 FROM trips
 WHERE trip_id = $1
 LIMIT 1
