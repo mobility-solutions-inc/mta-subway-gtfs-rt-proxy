@@ -72,6 +72,18 @@ interface ServeFeedConfig {
 
 type FeedEntityType = 'trip-updates' | 'vehicle-positions'
 
+const onlyEntitiesOf = (
+	message: FeedMessage,
+	entityType: FeedEntityType,
+): FeedMessage => ({
+	...message,
+	entity: message.entity.filter((entity) =>
+		entityType === 'trip-updates'
+			? entity.trip_update != null
+			: entity.vehicle != null,
+	),
+})
+
 const serveFeed = (cfg: ServeFeedConfig) => {
 	const { scheduleFeedDigestSlice } = cfg
 
@@ -98,14 +110,8 @@ const serveFeed = (cfg: ServeFeedConfig) => {
 		message: FeedMessage,
 	): [FeedMessage, FeedMessage, FeedMessage] => [
 		message,
-		{
-			...message,
-			entity: message.entity.filter((entity) => entity.trip_update != null),
-		},
-		{
-			...message,
-			entity: message.entity.filter((entity) => entity.vehicle != null),
-		},
+		onlyEntitiesOf(message, 'trip-updates'),
+		onlyEntitiesOf(message, 'vehicle-positions'),
 	]
 	const setFeed = (message: FeedMessage) => {
 		publication++
@@ -161,14 +167,35 @@ const serveFeed = (cfg: ServeFeedConfig) => {
 		})
 	}
 
+	// Serve a message other than the published one. It is encoded only when asked
+	// for, so that a rarely needed variant costs the regular updates nothing.
+	const serveOnDemand = (
+		req: HttpRequest,
+		res: HttpResponse,
+		entityType: FeedEntityType,
+		message: FeedMessage,
+	) => {
+		void (async () => {
+			try {
+				const encoded = await encodeFeedMessageCooperatively(
+					onlyEntitiesOf(message, entityType),
+				)
+				await serveBuffer(req, res, encoded, {
+					timeModified: new Date(),
+					etag: computeEtag(encoded),
+				})
+			} catch (err: unknown) {
+				res.destroy(err instanceof Error ? err : new Error(String(err)))
+			}
+		})()
+	}
+
 	return {
 		setFeed,
 		setFeedCooperatively,
 		onRequest,
-		isReady: (accept?: (message: FeedMessage) => boolean) =>
-			feed !== null &&
-			publishedMessage !== null &&
-			(accept?.(publishedMessage) ?? true),
+		serveOnDemand,
+		getPublishedMessage: () => publishedMessage,
 	}
 }
 

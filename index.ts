@@ -215,7 +215,8 @@ const createService = async (opt: CreateServiceOptions = {}) => {
 		const {
 			setFeedCooperatively: setAggregateFeedMessage,
 			onRequest: serveAggregateFeedOnRequest,
-			isReady: aggregateIsReady,
+			serveOnDemand: serveAggregateFeedOnDemand,
+			getPublishedMessage: getPublishedAggregate,
 		} = serveFeed({
 			scheduleFeedDigest,
 			scheduleFeedDigestSlice,
@@ -383,8 +384,23 @@ const createService = async (opt: CreateServiceOptions = {}) => {
 							etag: archive.etag,
 							lastModified: archive.lastModified,
 						},
-						isReady: () => aggregateIsReady(aggregateFeed.isHistoryReady),
-						serve: serveAggregateFeedOnRequest,
+						staleSources: () => {
+							const published = getPublishedAggregate()
+							return published && aggregateFeed.staleHistorySources(published)
+						},
+						serve: (req, res, entityType, staleSources) => {
+							const published = getPublishedAggregate()
+							if (staleSources.length === 0 || !published) {
+								serveAggregateFeedOnRequest(req, res, entityType)
+								return
+							}
+							serveAggregateFeedOnDemand(
+								req,
+								res,
+								entityType,
+								aggregateFeed.withoutSources(published, staleSources),
+							)
+						},
 					}
 				: null
 		const handlers: ScheduleFeedHandlers = {
